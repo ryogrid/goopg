@@ -21917,18 +21917,24 @@ completion path.
     - With PROGRESS: phase "estimating backup size", each tablespace's and the base directory's size by sendDir's sizeonly arithmetic \(512\-byte header per member, contents padded\), sent in kB in the tablespace list; backup\_total is their sum and follows backup\_streamed when passed \(basebackup\_progress\_archive\_contents\)\.
     - pg\_basebackup \-P against goopg and PG 18\.3 with a stray symlink and a symlinked pg\_stat\_tmp: same two WARNINGs, a kB total, pg\_stat\_tmp/ as a directory\. TestCollectBaseEntriesSymlinks; PgBasebackup010/011 and PgVerifybackup001\-010 pass\.
   - Movement: none\.
-- [ ] **M0150-0118 — BASE\_BACKUP server\-side lz4 / zstd compression is refused** \(filed 2026\-12\-23 by M0095\-0005h; nearby, not worked\)
-  Kind: impl
+- [ ] **M0150-0118 — BASE\_BACKUP server\-side lz4 / zstd compression is refused** \(filed 2026\-12\-23 by M0095\-0005h; OWNER DECISION since 2027\-01\-02 — not selectable\)
+  Kind: decision
   Parent: none
   Origin: M0095\-0005h
   - Proof: `pg_basebackup \-\-compress server\-lz4` / `server\-zstd` fail "invalid compression specification: this build does not support compression with LZ4 / ZSTD", as on the PG 18\.3 oracle build \(no lz4 / zstd\); a PG built with them writes `\.tar\.lz4` / `\.tar\.zst` archives \(basebackup\_lz4\.c, basebackup\_zstd\.c\), and 008 / 009 / 010 then run their lz4 / zstd cases\.
   - Scope: internal/backup/basebackup\_target\.go parseCompressSpecification \(level ranges, zstd workers / long\) and a compressor stage in baseBackupStreamer\.beginArchive; needs an lz4 / zstd codec and an oracle build with them to compare against\.
-- [ ] **M0150-0119 — pg\_typeof inside a polymorphic SQL function reports text, not the actual argument type** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+  - 2027\-01\-02 \(reclassified, M0150 order\): pg\_basebackup \-\-compress server\-lz4 / server\-zstd / server\-zstd:level=5,workers=2 / server\-gzip:9 / server\-gzip:level=10 give output identical to the PG 18\.3 oracle, which is built without lz4 and zstd \(pg\_config \-\-configure\)\. goopg already behaves as that build\.
+    - Decision needed, as M0150\-0157 for ICU: \(a\) stay a \-\-without\-lz4 \-\-without\-zstd build like the oracle; \(b\) add lz4 / zstd codecs \(a Go module dependency\) and build an oracle with them to compare the archives and the 008 / 009 / 010 cases against\.
+- [x] **M0150-0119 — pg\_typeof inside a polymorphic SQL function reports text, not the actual argument type** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a36
   - Proof: regress polymorphism's `pg\_typeof\(x\)` over `anyarray` / `anycompatiblearray` / `anyelement` / `anycompatible` arguments prints `text` where PG 18\.3 prints the resolved type \(`integer\[\]`, `numeric\[\]`, …\); the planner folds pg\_typeof from the declared pseudo\-type name, which pgTypeofOIDForName maps to text\.
   - Scope: resolve polymorphic parameters to the call's actual argument types before folding pg\_typeof \(PG: the function body is planned with the resolved types, get\_call\_expr\_argtype / sql\_fn\_parser\_setup\), internal/optimizer foldPgTypeof and the SQL\-function body planning\.
+  - 2027\-01\-02 \(done, stale\): at bab973c83 pg\_typeof over anyelement / anyarray / anycompatible / anycompatiblearray parameters \(by name and as $1\) gives PG 18\.3's types on the probe; the pg\_typeof lines of regress polymorphism no longer differ \(66 mismatch lines, as the inventory already records\)\. Fixed by later owner work on polymorphic resolution\.
+    - Pin added: TestPort\_PolymorphicPgTypeof\.
+    - Found on the way: M0150\-0162 \(CREATE FUNCTION accepts a polymorphic result it cannot infer\)\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0120 — a relation's pg\_type rowtype rows outlive it: temp tables at session end, and the RENAME behind a temp shadow** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22207,6 +22213,12 @@ completion path.
   Origin: M0150\-0116
   - Proof: `CREATE DOMAIN d AS int CHECK \(VALUE > 0\); SELECT \(\(\-1\)::d\) IS NULL; SELECT pg\_typeof\(\(\-1\)::d\);` give `f` and `d` on goopg; PG 18\.3 raises `value for domain d violates check constraint "d\_check"` for both \(probe 2027\-01\-02\)\. `SELECT \(\-1\)::d` and `coalesce\(\(\-1\)::d, 0\)` do raise\.
   - Scope: the IS NULL fold over a non\-null constant and pg\_typeof's type\-only shortcut drop the CoerceToDomain; PG's eval\_const\_expressions never folds a CoerceToDomain with constraints \(clauses\.c\) and pg\_typeof evaluates its argument\.
+- [ ] **M0150-0162 — CREATE FUNCTION accepts a polymorphic result type that no argument determines** \(filed 2027\-01\-02 by M0150\-0119; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0119
+  - Proof: regress polymorphism: `create function anyctest\(anycompatible\) returns anycompatiblemultirange as $$ select $1 $$ language sql` succeeds on goopg; PG 18\.3 raises 42P13 `cannot determine result data type` with DETAIL `A result of type anycompatiblemultirange requires at least one input of type anycompatiblerange or anycompatiblemultirange\.` \(5 such statements in the case\)\. The leftover functions then make later calls `anyctest\(variadic array\[11, 12\]\)` fail `is not unique`\.
+  - Scope: pg\_proc\.c / funcapi\.c check\_valid\_polymorphic\_signature at CREATE FUNCTION \(and CREATE AGGREGATE\), with its DETAIL variants per result pseudo\-type\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
