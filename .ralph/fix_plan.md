@@ -21953,12 +21953,16 @@ completion path.
   - 2027\-01\-02 \(done, stale\): at b070da4ff `drop domain mydomain cascade` and `drop type two\_ints cascade` print PG's `NOTICE:  drop cascades to type …` and drop the range with its multirange and arrays — no pg\_type or pg\_range rows left, also after a restart; output identical to PG 18\.3 on the probe\. Fixed by later owner work on type dependencies\.
     - Pin added: TestPort\_DropCascadeDependentRange \(re\-creating the names afterwards works\)\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0122 — `multirange\_type\_name` naming a built\-in type alias is accepted** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+- [x] **M0150-0122 — `multirange\_type\_name` naming a built\-in type alias is accepted** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a36
   - Proof: regress multirangetypes `create type textrange1 as range\(subtype=text, multirange\_type\_name=int, collation="C"\)` — PG raises 42710 `type "int4" already exists` \(the grammar maps `int` to pg\_catalog\.int4\); goopg creates textrange1 with a multirange named `int`, so the following `… multirange\_type\_name=multirange\_of\_text …` fails with `type "textrange1" already exists`\.
   - Scope: resolve the multirange\_type\_name option like a type name \(SystemTypeName aliases, schema qualification\) in the parser / execCreateType before checkRangeTypeNames\.
+  - 2027\-01\-02 \(done\): at eb7920bce the reported case already raised `type "int4" already exists` \(also integer / pg\_catalog\.int4 / varchar\), but a quoted `multirange\_type\_name = "int"` — a new name in PG — failed `type "int" does not exist`, then `type "int4" already exists`: the value went through the column\-type path \(rejectTypeName\) and the executor's alias map\.
+    - Grammar: range\_opt\_value now yields the parsed type; newRangeOpt keeps a quoted value of a name option \(multirange\_type\_name, canonical, subtype\_diff, collation\) as written and marks it; CreateTypeStmt\.RangeMultirangeQuoted; checkRangeTypeNames skips the keyword / alias checks for it\. Goldens unchanged\.
+    - Probe identical to PG 18\.3 \(9 statements, incl\. `"Mixed"` and unquoted `text`\); TestRangeMultirangeTypeNameQuoting, TestPort\_RangeMultirangeTypeName\.
+  - Movement: none — regress multirangetypes 17 / rangetypes 39 unchanged \(run in schedule order; multirangetypes alone gives 34 because rangetypes creates arrayrange\)\.
 - [ ] **M0150-0123 — a view's `\_RETURN` rule has no pg\_rewrite row and takes no OID** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
   Kind: impl
   Parent: none

@@ -407,7 +407,10 @@ func (o *ddlOp) checkRangeTypeNames(s *parser.CreateTypeStmt, ns, multirangeNs u
 	if err := takeName(name, ns); err != nil {
 		return err
 	}
-	if mr := s.RangeMultirangeName; mr != "" {
+	if mr := s.RangeMultirangeName; mr != "" && s.RangeMultirangeQuoted {
+		// A quoted name is a name, not a keyword type (M0150-0122).
+		return takeName(mr, multirangeNs)
+	} else if mr != "" {
 		// The words of the grammar are types of pg_catalog.
 		switch mr {
 		case "numeric", "varchar", "bit", "varbit", "time", "timestamp", "interval":

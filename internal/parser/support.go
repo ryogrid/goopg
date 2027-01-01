@@ -3177,9 +3177,10 @@ func mergeNotMatchedBy(word string) *MergeWhenClause {
 // kvPair carries one `NAME = value` option from CREATE TYPE ... AS RANGE.
 // val is typeSpelling's text, as def_arg of gram.y is a type.
 type kvPair struct {
-	key  string
-	val  string
-	pos  int
+	key    string
+	val    string
+	pos    int
+	quoted bool // the value was a quoted identifier
 }
 
 func appendRangeOpt(list any, one *kvPair) []any {
@@ -3215,6 +3216,7 @@ func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 		case "multirange_type_name":
 			i := strings.LastIndexByte(o.val, '.')
 			st.RangeMultirangeSchema, st.RangeMultirangeName = o.val[:max(i, 0)], o.val[i+1:]
+			st.RangeMultirangeQuoted = o.quoted
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
@@ -3261,6 +3263,23 @@ func typeSpelling(l yyLexer, typ any, pos int) string {
 		out += " [ ]"
 	}
 	return out
+}
+
+// newRangeOpt is one CREATE TYPE … AS RANGE option with its value's text.
+// gram.y's def_arg is a func_type, so a bare `int` is pg_catalog.int4 there;
+// but only SUBTYPE is looked up as a type: multirange_type_name, canonical,
+// subtype_diff and collation are names, and a quoted one is taken as written
+// (`multirange_type_name = "int"` names a new type int), where a column type
+// would reject it. M0150-0122.
+func newRangeOpt(l yyLexer, key string, typ any, valPos, keyPos int) *kvPair {
+	if tw, _ := typ.(*typeWithArgs); tw != nil && tw.quoted && key != "subtype" {
+		name := tw.ct.name
+		if tw.ct.schema != "" {
+			name = tw.ct.schema + "." + name
+		}
+		return &kvPair{key: key, val: name, pos: keyPos, quoted: true}
+	}
+	return &kvPair{key: key, val: typeSpelling(l, typ, valPos), pos: keyPos}
 }
 
 // rawTypeSpan reproduces legacy's inner token scan: from the token at byte

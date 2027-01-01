@@ -4615,6 +4615,9 @@ type CreateTypeStmt struct {
 	// PostgreSQL's makeMultirangeTypeName ("range"->"multirange", else append
 	// "_multirange").
 	RangeMultirangeSchema, RangeMultirangeName string
+	// RangeMultirangeQuoted: multirange_type_name was a quoted identifier, a
+	// name as written rather than a keyword type of pg_catalog. M0150-0122.
+	RangeMultirangeQuoted bool `dump:"omitempty"`
 	// RangeOpclassName is the explicit `subtype_opclass` value's bare name
 	// (schema qualification dropped).
 	// Empty means "resolve the subtype's default btree opclass".

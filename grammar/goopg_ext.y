@@ -2644,16 +2644,16 @@ range_opt_list:
    other three are object names of which legacy keeps only the last part. */
 range_opt:
 		ColId '=' range_opt_value
-			{ $$ = &kvPair{key: lowerIdent($1), val: $3, pos: $<p>1} }
+			{ $$ = newRangeOpt(yylex, lowerIdent($1), $3, $<p>3, $<p>1) }
 	/* COLLATION is a type_func_name keyword, not a ColId, so it needs its own
 	   alternative; the other three option names are ordinary identifiers. */
 	| COLLATION '=' range_opt_value
-			{ $$ = &kvPair{key: "collation", val: $3, pos: $<p>1} }
+			{ $$ = newRangeOpt(yylex, "collation", $3, $<p>3, $<p>1) }
 
 /* `SUBTYPE = int4[]` is a real spelling, so the value takes an array tail;
    the three name-valued options never carry one and ignore it. */
 range_opt_value:
-		col_type_name    { $$ = typeSpelling(yylex, $1, $<p>1) }
+		col_type_name    { $$ = $1 }
 
 /* The type names of gram.y that are more than one word. */
 type_zone:

@@ -124,8 +124,8 @@
 %type <strs>	enum_val_list column_type_ref
 %type <tflds>	type_field_list
 %type <tfld>	type_field
-%type <str>	range_opt_value typmod_list type_zone words_type_name opt_typmod_p
-%type <node>	range_opt seq_opt domain_constraint domain_constraint_elem
+%type <str>	typmod_list type_zone words_type_name opt_typmod_p
+%type <node>	range_opt range_opt_value seq_opt domain_constraint domain_constraint_elem
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
 %type <mwc>	merge_when_clause merge_match
