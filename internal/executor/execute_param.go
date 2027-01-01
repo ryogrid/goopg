@@ -28,7 +28,11 @@ func EvalExecuteParam(ctx *Context, e parser.Expr, target string) (v Datum, from
 	}
 	switch c := e.(type) {
 	case *parser.NullConst:
-		return NullDatum, from, true, nil
+		// EvaluateParams coerces NULL to the parameter's type too, so a
+		// domain's NOT NULL (or a CHECK that refuses NULL) applies
+		// (M0150-0113).
+		v, _, err = coerceDomains(ctx, NullDatum, catalog.Type{Name: target, IsArray: isArray}, false, c.Pos())
+		return v, from, true, err
 	case *parser.StringConst:
 		v, err = CoerceParamToDeclaredType(NewStringDatum(c.Value), target+arraySuffix(isArray), ctx)
 		if ee, isExec := err.(*ExecError); isExec && ee.Pos == 0 {

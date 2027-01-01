@@ -21869,12 +21869,15 @@ completion path.
   - > **ESCALATION 2026\-12\-21 \(S2, wrong dump output\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
   - Proof: `CREATE DATABASE r4`; in r4 `CREATE TABLE pp \(id int\) PARTITION BY LIST \(id\)` then `SELECT pg\_get\_partkeydef\('pp'::regclass\)` is '' \(postgres: `LIST \(id\)`\), `\\d pp` shows no Partition key, and pg\_dump of r4 emits `PARTITION BY ;` — the restore fails\. Routing still works \(an unmatched INSERT raises 23514\)\.
   - Scope: pg\_get\_partkeydef \(and the \\d partition\-key query\) resolves the relation without the connection's database; thread NamespaceDBOid like the pg\_class builders\. Related: M0150\-0079 \(regclass output prints the OID there\)\.
-- [ ] **M0150-0113 — a cast of NULL to a NOT NULL domain returns NULL instead of raising** \(filed 2026\-12\-21 by M0110\-0001e; nearby, not worked\)
+- [x] **M0150-0113 — a cast of NULL to a NOT NULL domain returns NULL instead of raising** \(filed 2026\-12\-21 by M0110\-0001e; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0110\-0001e
   - Proof: `CREATE DOMAIN d1 AS text NOT NULL; SELECT NULL::d1` \(or `CAST\(NULL AS d1\)`\) returns one NULL row; PG raises 23502 "domain d1 does not allow null values" \(domain\_check\_input\)\. INSERT of NULL into a d1 column is rejected correctly\.
   - Scope: the cast\-to\-domain path \(executor/expr\.go domain check on casts\) skips the not\-null test for a NULL input; apply it as domain\_check\_input does\.
+  - 2027\-01\-02 \(done\): at dd248ff52 the casts already raise 23502 \(owner P15 work on domain coercion\), but `PREPARE p\(d1\) AS SELECT $1; EXECUTE p\(NULL\)` still returned NULL: EvalExecuteParam returned a NULL argument without coercing it\. It now goes through coerceDomains, as EvaluateParams coerces every argument; a CHECK that refuses NULL applies too\. Output identical to PG 18\.3 on a 6\-statement probe\.
+    - Pin: TestPort\_DomainNullCoercion \(cast, INSERT, EXECUTE with NOT NULL and CHECK\)\.
+  - Movement: none\.
 - [ ] **M0150-0114 — a cast to a domain does not evaluate the domain's CHECK constraints** \(filed 2026\-12\-23 by M0110\-0001e2d; S2 — wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -21882,6 +21885,7 @@ completion path.
   - > **ESCALATION 2026\-12\-23 \(S2, wrong results\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
   - Proof: `CREATE DOMAIN pd AS int CHECK \(VALUE > 0\); SELECT \(\-1\)::pd` \(also `'\-1'::pd`, `x::pd` over a VALUES column, a schema\-qualified domain\) returns \-1; PG 18\.3 raises 23514 `value for domain pd violates check constraint "pd\_check"` \(ExecEvalConstraintCheck\)\. INSERT of \-1 into a pd column is rejected correctly\. Pre\-existing: deferral ledger 2026\-07\-01 M0119\-0004 row \(non\-IN CHECK predicates unevaluated at cast\)\.
   - Scope: the cast arm in executor/expr\.go only runs checkDomainInValues \(the `VALUE IN \(…\)` form\); evaluate every CHECK predicate with VALUE bound, as domain\_check\_input / the column path does; M0150\-0113 \(NOT NULL on a cast\) is the same site\.
+  - Probe 2027\-01\-02 \(M0150\-0113, not worked — S2 awaiting placement\): at dd248ff52 `CREATE DOMAIN d2 AS int CHECK \(VALUE > 0\); SELECT \(\-1\)::d2` raises PG's `value for domain d2 violates check constraint "d2\_check"`; re\-check the entry's own repro before working it\.
 - [ ] **M0150-0115 — CREATE FUNCTION / CREATE PROCEDURE accept argument and result types that do not exist** \(filed 2026\-12\-23 by M0110\-0001e2d; nearby, not worked\)
   Kind: impl
   Parent: none
