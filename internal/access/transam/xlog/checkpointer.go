@@ -317,6 +317,8 @@ type Checkpointer struct {
 	twoPhaseFn atomic.Pointer[func(redo uint64) error]
 	// shutdownSlotsFn is Slots.LimitSavedLSNs (SetShutdownSlotsFn).
 	shutdownSlotsFn atomic.Pointer[func(recordLSN uint64)]
+	// saveSlotsFn is Slots.SaveDirty (SetSaveSlotsFn).
+	saveSlotsFn atomic.Pointer[func() error]
 
 	flusher DirtyPageFlusher
 	wal     checkpointWAL
@@ -599,6 +601,13 @@ func (c *Checkpointer) SetTwoPhaseCheckpointFn(fn func(redo uint64) error) {
 // walsender can have sent it yet. M0149-0083b.
 func (c *Checkpointer) SetShutdownSlotsFn(fn func(recordLSN uint64)) {
 	c.shutdownSlotsFn.Store(&fn)
+}
+
+// SetSaveSlotsFn installs CheckPointReplicationSlots' save of the slots that
+// changed only in memory (Slots.SaveDirty); every checkpoint calls it, the
+// shutdown checkpoint after the shutdown slots function.
+func (c *Checkpointer) SetSaveSlotsFn(fn func() error) {
+	c.saveSlotsFn.Store(&fn)
 }
 
 func (c *Checkpointer) SetInterval(d time.Duration) {
@@ -1213,6 +1222,13 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 	// A shutdown checkpoint's redo pointer is its own record's position.
 	if fn := c.shutdownSlotsFn.Load(); fn != nil && shutdown {
 		(*fn)(redoLSN0)
+	}
+	// CheckPointGuts → CheckPointReplicationSlots: slots changed only in
+	// memory since their last save are written out. M0149-0083b item 1.
+	if fn := c.saveSlotsFn.Load(); fn != nil {
+		if err := (*fn)(); err != nil {
+			return fmt.Errorf("checkpoint replication slots: %w", err)
+		}
 	}
 	// M0102-0007: redoLSN0 (computed and published above, BEFORE the flush)
 	// is what the PG-compatible checkpoint record carries — PG's xlogreader

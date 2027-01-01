@@ -2867,6 +2867,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return txnMgr.CheckPointTwoPhase(redo)
 	})
 	cp.SetShutdownSlotsFn(slotsReg.LimitSavedLSNs)
+	cp.SetSaveSlotsFn(slotsReg.SaveDirty)
 
 	rt := &Runtime{
 		timeZone:       opts.TimeZone,

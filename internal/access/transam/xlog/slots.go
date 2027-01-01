@@ -109,6 +109,11 @@ type Slot struct {
 	// slot is free after a restart. M0149-0082b.
 	ActivePID int32 `json:"-"`
 
+	// dirty is ReplicationSlot.dirty: a confirmation moved only
+	// confirmed_flush_lsn, which stays in memory until the next checkpoint
+	// saves the slot (SaveDirty). M0149-0083b item 1.
+	dirty bool
+
 	// Temporary is persistency RS_TEMPORARY (RS_PERSISTENT when false):
 	// such a slot is not restored at startup (RestoreSlotFromDisk drops
 	// it). Failover is the slot's failover flag (synchronized to standbys
@@ -656,7 +661,13 @@ func (s *Slots) AdvanceLogicalFeedback(name string, flush, restartCap uint64) er
 	changed := false
 	if flush > slot.ConfirmedFlushLSN {
 		slot.ConfirmedFlushLSN = flush
-		changed = true
+		// LogicalConfirmReceivedLocation: a confirmation alone changes
+		// memory and marks the slot dirty; the slot is saved now only
+		// when restart_lsn or catalog_xmin moves, else at the next
+		// checkpoint. Saving (with an fsync) on each of a subscriber's
+		// replies held a PG subscriber's catch-up back by tens of seconds
+		// (AI-20270102-000001-005).
+		slot.dirty = true
 	}
 	restart := flush
 	if restartCap < restart {
@@ -673,6 +684,25 @@ func (s *Slots) AdvanceLogicalFeedback(name string, flush, restartCap uint64) er
 		return nil
 	}
 	return s.writeSlotLocked(slot)
+}
+
+// SaveDirty is CheckPointReplicationSlots: every slot whose in-memory state
+// has changed since it was last saved is written out. Each checkpoint calls
+// it; the shutdown checkpoint after LimitSavedLSNs, so no saved position
+// passes its record. M0149-0083b item 1.
+func (s *Slots) SaveDirty() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var firstErr error
+	for _, slot := range s.m {
+		if !slot.dirty {
+			continue
+		}
+		if err := s.writeSlotLocked(slot); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // ErrSlotNotReserved is pg_replication_slot_advance's "cannot be advanced":
@@ -1144,6 +1174,7 @@ func (s *Slots) writeSlotLocked(slot *Slot) error {
 		_ = file.Sync(d)
 		_ = d.Close()
 	}
+	slot.dirty = false
 	return nil
 }
 
