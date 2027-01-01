@@ -91,7 +91,7 @@ Recommended order, 03 §5.3. The analysis is under "Benchmarks", P8.
 - [x] T8.7 A kernel for batches of rows from Go: aggregates over joins, index scans, appends, subqueries (03 §5.3 (c))
 - [x] T8.8 Third independent review, of P8: no wrong rows, crash, race or leak from P8; one speed defect, integer keys with some strides were up to 4 times slower in the hash table, fixed together with an older defect, the zone of timetz keys; the other older differences are in the ledger (JIT-R3-*)
 
-- [ ] T8.9 TPC-H Q2 with `jit = off`: 466 ms in the JIT build, 350 in the default build, same plan. No kernel is involved; see "T8.6"
+- [x] T8.9 TPC-H Q2 with `jit = off`: 466 ms in the JIT build, 350 in the default build, same plan. Page faults of fresh memory, in every build; no defect of goopg, see "T8.6"
 
 ## P9 Bitmap scans, code cache
 
@@ -145,10 +145,24 @@ T9.3, `scripts/jit-bench.sh`, best of 5 runs in ms (e8bd3b0e3, and the same with
 
 ## P10 Completion
 
-- [ ] T10.1 Whole regress suite with JIT forced
+- [x] T10.1 Whole regress suite and isolation suite with JIT forced: no difference to `jit = off`, see below
 - [x] T10.2 `jit_dump_bitcode`
 - [ ] T10.3 Default of `jit`
 - [ ] T10.4 Findings moved into the design documents, ledger complete
+
+### T10.1, 6f5d24fd0 and c5e319cc7, LLVM, all thresholds 0, every statement waits for its kernels
+
+| Suite | Compared | With `jit = off` | Forced | Kernels of the forced run |
+|---|---|---|---|---|
+| regress, twice | count and diff of 231 cases | 59 pass, 172 differ from PostgreSQL | the same | 6787 of scans (379 of them aggregate), 1224 of aggregates, 2 of nested loops; in 147 cases |
+| isolation | result of 122 specs and of 126 test functions | 246 pass, 3 skipped | the same | 11081 of scans, 292 of aggregates; in 53 of 126 servers |
+
+- Six regress cases differ between the runs, and also between two runs with `jit = off`: xid (transaction ids), random, foreign_key (order of constraints), stats (times), oidjoins (ctids), publication (order of a column list that the query does
+  not sort; no kernel runs in this case). No compilation failed.
+- The cases run one after the other in four servers, not in the parallel groups of PostgreSQL's schedule.
+- 84 regress cases ran no kernel. Of the nested loops there were only 2, so the kernels of joins rest on TestJitJoin, the random tests and the digests.
+- The runner ignores empty lines and the amount of white space.
+- Not covered: the other tests of internal/testport (recovery, replication, contrib) with the JIT forced, and the change from Go to the kernel in the middle of a scan, which only happens without waiting; the digests of the benchmarks have that.
 
 ## Environment
 
@@ -307,8 +321,16 @@ that of TPC-H from 8.6 to 8.4 s. No query is slower by more than the differences
 
 No query of TPC-H is slower than 1.05x; of TPC-DS Q24 (15 to 16 ms), Q40 (20 to 22), Q82 (3 to 4) and Q90 (20 to 22).
 
-**TPC-H Q2.** With `jit = off` the JIT build needs 466 ms in every run, the default build 340 to 370. The plans are equal and no kernel runs. The JIT build of T5.7 had 352 to 373 in two servers and 475 to 483 in a third, so one binary can do both:
-it is a property of the server's start, not of P8. The two builds also differ in the Go version (go1.27.5 and go1.26.8). The cause is not known.
+**TPC-H Q2.** In these runs the JIT build needed 466 ms with `jit = off`, the default build 340 to 370, with equal plans and no kernel. The cause is neither the build nor Go 1.27 (T8.9): it is the price of fresh memory.
+With `GOGC=off` nothing is reused, so each run of Q2 touches 200 MB of new pages (52,000 faults). After a process has used some GB, the kernel needs twice as long for each of them. A C program that only touches pages shows it too: 90 to
+100 ms per 256 MB at first, 180 to 235 after about 4 GB. Why the kernel does so is not shown; it can be that the WSL2 host has to back the pages first.
+
+| Servers, `jit = off`, `GOGC=off` | go1.26.8 default | go1.27.5 default | go1.27.5 JIT | JIT build of the runs above |
+|---|---|---|---|---|
+| Q2 14 times in a fresh server, 5 servers each | 350 to 360 | 350 to 360 | 350 to 360 | 345 to 360 |
+| Q2 after 7 times Q1, 3 servers each: first runs, then after 9 to 13 runs | 345, 475 | 345, 480 | 350, 480 | 340, 485 |
+
+With `GOGC=100` the runs that reuse memory take 265 to 280 ms. Comparisons of binaries have to alternate them, and take the minimum of several servers.
 
 ### T5.7, quiet machine, 773bc7e30, GOAMD64=v3, sum of the minimum of 5 runs (PG: 3), s
 
