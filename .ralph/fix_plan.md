@@ -21670,12 +21670,15 @@ Movement: none — fixed earlier by owner work; pin only\.
   - Resume: bisect first \(the rows were passing\); then the error position of time/timetz input errors and ruleutils' AT LOCAL / AT TIME ZONE deparse\.
   - 2027\-01\-01 \(done, stale\): at 3f98e1782 pg\-regress\-runner gives time 0/207 and timetz 0/298, and TestPort\_RegressSuite/time and /timetz pass; the inventory rows were already pass\. Fixed by later work \(likely the P18 owner merges of 2026\-12\-28, e\.g\. 6f4f1a3e4\); the must\-pass suite is the pin\.
   - Movement: none — already fixed\.
-- [ ] **M0150-0096 — statistics views that still carry timestamps as text** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
+- [x] **M0150-0096 — statistics views that still carry timestamps as text** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0095\-0004c3
   - pg\_stat\_replication\.backend\_start and the text\-typed timestamp column of the view at initdb/replication\_views\.go:172 \(latest\_end\_time\) are timestamptz in PG; goopg declares text\. pg\_stat\_activity\.xact\_start is NULL for the backend running the query inside an implicit transaction, where PG shows the transaction start\.
   - Resume: declare timestamptz and render with the same helper as activityTimestamptz \(initdb/pg\_stat\_activity\_view\.go\); set the activity registry's xact start for implicit transactions\.
+  - 2027\-01\-01 \(done, stale\): at e9298b5f0 pg\_stat\_replication\.backend\_start / reply\_time, pg\_stat\_wal\_receiver and pg\_stat\_subscription time columns are timestamptz both in pg\_attribute and in the result \(\\gdesc\); pg\_stat\_activity\.xact\_start is set for an implicit transaction \(≤ query\_start\) and equals now\(\) in an explicit one\. Fixed by later work \(commit not pinned down\)\.
+    - Pin added: TestPort\_StatViewTimestamps\.
+  - Movement: none — already fixed\.
 - [ ] **M0150-0097 — a statement goopg cannot parse reports goopg's own text, not PG's syntax error** \(filed 2026\-12\-19 by M0095\-0004h2; nearby, not worked\)
   Kind: impl
   Parent: none
