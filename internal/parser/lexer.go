@@ -42,6 +42,79 @@ func lexInto(dst []Token, input string) ([]Token, error) {
 type lexer struct {
 	src string
 	pos int
+	// notes, when set, collects the NOTICE text of every identifier
+	// truncateIdent clipped (IdentifierTruncationNotices).
+	notes *[]string
+}
+
+// NameDataLen is NAMEDATALEN: an identifier keeps at most NameDataLen-1 bytes.
+const NameDataLen = 64
+
+// truncateIdent is scansup.c truncate_identifier: an identifier of
+// NAMEDATALEN bytes or more is clipped to NAMEDATALEN-1 at a character
+// boundary (pg_mbcliplen), with the NOTICE `identifier "…" will be truncated
+// to "…"` (42622), which IdentifierTruncationNotices reports. M0150-0154.
+func (l *lexer) truncateIdent(s string) string {
+	if len(s) < NameDataLen {
+		return s
+	}
+	n := NameDataLen - 1
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	if l.notes != nil {
+		*l.notes = append(*l.notes, fmt.Sprintf("identifier \"%s\" will be truncated to \"%s\"", s, s[:n]))
+	}
+	return s[:n]
+}
+
+// IdentifierTruncationNotices lexes src and returns the NOTICE text for each
+// identifier the scanner truncates, in order — what PG's scanner reports
+// while it reads the statement. Statements without a long enough run of
+// identifier characters or a quoted identifier skip the scan.
+func IdentifierTruncationNotices(src string) []string {
+	if !mayHaveLongIdent(src) {
+		return nil
+	}
+	var notes []string
+	l := &lexer{src: src, notes: &notes}
+	for {
+		tok, err := l.next()
+		if err != nil || tok.Kind == TokenEOF {
+			return notes
+		}
+	}
+}
+
+// mayHaveLongIdent reports that src has a run of NameDataLen or more
+// identifier bytes, or a double-quoted part that long (escapes and doubled
+// quotes only shorten a quoted identifier).
+func mayHaveLongIdent(src string) bool {
+	if len(src) < NameDataLen {
+		return false
+	}
+	run := 0
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c == '"' {
+			end := strings.IndexByte(src[i+1:], '"')
+			if end < 0 || end >= NameDataLen {
+				return true
+			}
+			i += end + 1
+			run = 0
+			continue
+		}
+		if isIdentCont(c) {
+			run++
+			if run >= NameDataLen {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
 }
 
 func (l *lexer) errf(pos int, format string, args ...interface{}) error {
@@ -212,7 +285,7 @@ func (l *lexer) next() (Token, error) {
 		if kw, ok := keywords[text]; ok {
 			return Token{Kind: TokenKeyword, Keyword: kw, Value: text, Pos: start}, nil
 		}
-		return Token{Kind: TokenIdent, Value: text, Pos: start}, nil
+		return Token{Kind: TokenIdent, Value: l.truncateIdent(text), Pos: start}, nil
 
 	case c == '"':
 		// Quoted identifier; "" doubles to ".
@@ -226,7 +299,7 @@ func (l *lexer) next() (Token, error) {
 					continue
 				}
 				l.pos++
-				return Token{Kind: TokenQuotedIdent, Value: b.String(), Pos: start}, nil
+				return Token{Kind: TokenQuotedIdent, Value: l.truncateIdent(b.String()), Pos: start}, nil
 			}
 			b.WriteByte(l.src[l.pos])
 			l.pos++
@@ -851,7 +924,7 @@ func (l *lexer) lexUnicodeEscapeQuote(start int, quoteChar byte) (Token, error) 
 	if quoteChar == '\'' {
 		return Token{Kind: TokenStringLit, Value: decoded, Pos: start}, nil
 	}
-	return Token{Kind: TokenQuotedIdent, Value: decoded, Pos: start}, nil
+	return Token{Kind: TokenQuotedIdent, Value: l.truncateIdent(decoded), Pos: start}, nil
 }
 
 // decodeUnicodeEscapes decodes a raw U&'...'/U&"..." body (already fully

@@ -2719,6 +2719,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		case libpq.MsgParse:
 			usage := startStatementUsage(sess)
 			endMessage := extended.beginMessage(ctx, entry, sess)
+			if err := writeIdentTruncationNotices(w, parseMessageQuery(f.Payload)); err != nil {
+				return
+			}
 			em := s.handleParseFrame(extended, f.Payload, sess)
 			endMessage()
 			if em != nil {

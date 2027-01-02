@@ -62,6 +62,9 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	}
+	if err := writeIdentTruncationNotices(w, q); err != nil { // M0150-0154
+		return err
+	}
 
 	// Per-statement query logging (GOOPG_LOG_STATEMENT). Logged here — the
 	// earliest point the full simple-query string is known, before routing to
