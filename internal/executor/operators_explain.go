@@ -7963,7 +7963,7 @@ func rowFieldText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (string, bool) {
 	typ, ok := castTypeName(x.TargetType, x.Typmod)
 	if !ok {
-		return "", false
+		return explicitExprCastText(x, reg, qualify)
 	}
 	if x.Typmod == 0 {
 		if src, ok := optimizer.ExprResultType(x.Operand); ok && !src.IsArray && len(src.Args) == 0 {
@@ -7988,6 +7988,30 @@ func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (str
 		return "NULL::" + typ, true
 	}
 	return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + typ, true
+}
+
+// explicitExprCastText is get_coercion_expr for an explicit cast of a
+// non-constant expression to a type castTypeName has no arm for:
+// `(expr)::type` with format_type's name, e.g. the
+// `(((i)::text || '/'::text))::pg_lsn` of regress pg_lsn (M0150-0145). A
+// cast to the operand's own type is no node (coerce_type returns the input
+// unchanged), and constants keep their own paths (ok false).
+func explicitExprCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (string, bool) {
+	if x.Typmod != 0 || x.TargetType == "" || x.TargetType == optimizer.UnknownTypeName {
+		return "", false
+	}
+	switch x.Operand.(type) {
+	case *optimizer.StringConst, *optimizer.NullConst:
+		return "", false
+	}
+	if _, isLit := coercibleLiteral(x.Operand); isLit {
+		return "", false
+	}
+	src, ok := optimizer.ExprResultType(x.Operand)
+	if !ok || src.Name == "" || src.Name == optimizer.UnknownTypeName || src.IsArray == strings.HasSuffix(x.TargetType, "[]") && strings.TrimSuffix(x.TargetType, "[]") == src.Name {
+		return "", false
+	}
+	return "(" + formatExprQual(x.Operand, reg, qualify) + ")::" + literalTypeName(x.TargetType), true
 }
 
 // castLiteralConstText is get_const_expr for a literal parse analysis

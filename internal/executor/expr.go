@@ -17407,7 +17407,7 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	tidStr := tidD.StringValue()
 	block, offset, ok := parseTidInput(tidStr)
 	if !ok {
-		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(),
+		return NullDatum, &ExecError{Code: "22P02",
 			Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", tidStr)}
 	}
 
@@ -17417,20 +17417,20 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 
 	if ctx.Catalog == nil {
-		return NullDatum, &ExecError{Code: "XX000", Pos: x.Pos(),
+		return NullDatum, &ExecError{Code: "XX000",
 			Message: "currtid2 requires a catalog"}
 	}
 
 	// Index: not supported.
 	if _, isIdx := ctx.Catalog.LookupIndex(parser.ObjectName{Name: relname}); isIdx {
-		return NullDatum, &ExecError{Code: "0A000", Pos: x.Pos(),
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: fmt.Sprintf("cannot open relation %q", relname),
 			Detail:  "This operation is not supported for indexes."}
 	}
 
 	tbl, found := ctx.Catalog.LookupTable(parser.ObjectName{Name: relname})
 	if !found {
-		return NullDatum, &ExecError{Code: "42P01", Pos: x.Pos(),
+		return NullDatum, &ExecError{Code: "42P01",
 			Message: fmt.Sprintf("relation %q does not exist", relname)}
 	}
 
@@ -17441,22 +17441,22 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			schema = "public"
 		}
 		qualName := schema + "." + tbl.Name
-		return NullDatum, &ExecError{Code: "0A000", Pos: x.Pos(),
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: fmt.Sprintf("cannot look at latest visible tid for relation %q", qualName)}
 	}
 
 	// View (non-matview): inspect for ctid column, resolve to base table.
 	if tbl.View != nil && !tbl.IsMatView {
-		return currtid2ViewCheck(tbl, block, offset, x.Pos(), ctx)
+		return currtid2ViewCheck(tbl, block, offset, ctx)
 	}
 
 	// Heap table or matview: check TID validity in storage.
-	return currtid2TIDCheck(tbl.Name, tbl, block, offset, x.Pos(), ctx)
+	return currtid2TIDCheck(tbl.Name, tbl, block, offset, ctx)
 }
 
 // currtid2ViewCheck handles currtid2 for a SQL view. Checks that the view
 // has a ctid column of type tid, then delegates TID validity to the base table.
-func currtid2ViewCheck(viewTbl *catalog.Table, block uint32, offset uint16, pos int, ctx *Context) (Datum, error) {
+func currtid2ViewCheck(viewTbl *catalog.Table, block uint32, offset uint16, ctx *Context) (Datum, error) {
 	var ctidTypeName string
 	for _, c := range viewTbl.Columns {
 		if c.Name == "ctid" {
@@ -17465,41 +17465,41 @@ func currtid2ViewCheck(viewTbl *catalog.Table, block uint32, offset uint16, pos 
 		}
 	}
 	if ctidTypeName == "" {
-		return NullDatum, &ExecError{Code: "0A000", Pos: pos,
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: "currtid cannot handle views with no CTID"}
 	}
 	if ctidTypeName != "tid" {
-		return NullDatum, &ExecError{Code: "0A000", Pos: pos,
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: "ctid isn't of type TID"}
 	}
 	// Resolve base table from view's FROM clause.
 	if viewTbl.View == nil || len(viewTbl.View.From) == 0 {
-		return NullDatum, &ExecError{Code: "0A000", Pos: pos,
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: "currtid cannot handle views with no CTID"}
 	}
 	baseTableName := viewTbl.View.From[0].Name
 	if baseTableName == "" {
-		return NullDatum, &ExecError{Code: "0A000", Pos: pos,
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: "currtid cannot handle views with no CTID"}
 	}
 	baseTbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: baseTableName})
 	if !ok {
-		return NullDatum, &ExecError{Code: "0A000", Pos: pos,
+		return NullDatum, &ExecError{Code: "0A000",
 			Message: "currtid cannot handle views with no CTID"}
 	}
-	return currtid2TIDCheck(baseTbl.Name, baseTbl, block, offset, pos, ctx)
+	return currtid2TIDCheck(baseTbl.Name, baseTbl, block, offset, ctx)
 }
 
 // currtid2TIDCheck verifies that (block, offset) is a valid address in tbl's
 // heap storage and returns the tid on success.
-func currtid2TIDCheck(relname string, tbl *catalog.Table, block uint32, offset uint16, pos int, ctx *Context) (Datum, error) {
+func currtid2TIDCheck(relname string, tbl *catalog.Table, block uint32, offset uint16, ctx *Context) (Datum, error) {
 	if ctx.Pool == nil || ctx.Catalog == nil {
 		return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 	}
 	rel := ctx.Catalog.RelFileNode(tbl)
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil || uint32(nBlocks) <= block {
-		return NullDatum, &ExecError{Code: "22000", Pos: pos,
+		return NullDatum, &ExecError{Code: "22000",
 			Message: fmt.Sprintf("tid (%d, %d) is not valid for relation %q", block, offset, relname)}
 	}
 	return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
