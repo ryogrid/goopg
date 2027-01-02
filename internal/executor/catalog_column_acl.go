@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"sync"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -70,7 +72,7 @@ func resyncCatalogAttrACL(ctx *Context, im *catalog.InMemory, tbl *catalog.Table
 	cols := pgAttributeColumnsPG18()
 	for i, c := range cols {
 		if c.Name == "attacl" {
-			row[i] = storedACLDatum(im, catalog.ColumnACLKey(tbl.DBOid, tbl.OID, attNum))
+			row[i] = storedACLDatum(im, catalog.ColumnACLKey(tableCatalogHeapDBOid(ctx), tbl.OID, attNum))
 		}
 	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
@@ -90,4 +92,61 @@ func resyncCatalogAttrACL(ctx *Context, im *catalog.InMemory, tbl *catalog.Table
 	}
 	_ = mirrorCatalogRelToPostgresDB(ctx, catalog.AttributeRelationId)
 	return nil
+}
+
+// catalogAttnums caches PG's attnum of each column of an initdb catalog by
+// name. initdb writes the same pg_attribute rows in every database.
+var catalogAttnums sync.Map // relOID -> map[string]int16
+
+func catalogPGAttnum(ctx *Context, relOID uint32, name string) (int16, bool) {
+	if m, ok := catalogAttnums.Load(relOID); ok {
+		n, found := m.(map[string]int16)[name]
+		return n, found
+	}
+	rel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: catalog.AttributeRelationId, Fork: storage.MainFork}
+	if ctx.Pool == nil || !ctx.Pool.Exists(rel) {
+		return 0, false
+	}
+	m := map[string]int16{}
+	eachCatalogTuple(ctx, rel, func(ht storage.HeapTuple) {
+		if !catalogTupleLive(ctx, ht.Header) {
+			return
+		}
+		if r, err := catalog.DecodePGAttributePhysicalRow(ht.Data); err == nil && r.AttRelID == relOID && r.AttNum > 0 && !r.AttIsDropped {
+			m[r.AttName] = int16(r.AttNum)
+		}
+	})
+	if len(m) == 0 {
+		return 0, false
+	}
+	catalogAttnums.Store(relOID, m)
+	n, found := m[name]
+	return n, found
+}
+
+// columnACLKeyFor is the ACL-store key of a column: for an initdb catalog,
+// whose pg_attribute is per database and whose virtual table orders its
+// columns otherwise, PG's attnum in the connection's database — the key the
+// column GRANT writes and the startup reload restores (initdb's own grants,
+// such as PUBLIC's SELECT on pg_subscription's columns, included).
+// virtualAttnum is the column's position in tbl.Columns (or a system
+// column's negative number).
+func columnACLKeyFor(ctx *Context, tbl *catalog.Table, virtualAttnum int16) catalog.ACLKey {
+	if !isInitdbCatalog(tbl) || ctx == nil {
+		return catalog.ColumnACLKey(tbl.DBOid, tbl.OID, virtualAttnum)
+	}
+	attnum := virtualAttnum
+	if virtualAttnum > 0 {
+		if c, ok := columnByAttNum(tbl, virtualAttnum); ok {
+			if n, found := catalogPGAttnum(ctx, tbl.OID, c.Name); found {
+				attnum = n
+			}
+		}
+	}
+	return catalog.ColumnACLKey(tableCatalogHeapDBOid(ctx), tbl.OID, attnum)
+}
+
+// columnACLObjectFor is columnACLObject with the key of columnACLKeyFor.
+func columnACLObjectFor(ctx *Context, im *catalog.InMemory, tblObj aclObject, tbl *catalog.Table, virtualAttnum int16) aclObject {
+	return storedACLObject(im, columnACLKeyFor(ctx, tbl, virtualAttnum), aclObject{owner: tblObj.owner})
 }

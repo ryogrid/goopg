@@ -179,7 +179,10 @@ func reloadColumnACLs(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatu
 				return nil, false, errSkipBuiltinRow
 			}
 			r := aclRow{relOID: uint32(d[relCol].Int), attNum: int16(d[numCol].Int)}
-			if r.relOID < catalog.FirstUserOID || executor.ACLColumnIsNull(d[aclCol]) {
+			// initdb catalogs included: their column grants (initdb's own,
+			// such as PUBLIC's SELECT on pg_subscription's columns, and a
+			// GRANT on a catalog column) live in attacl too. M0110-0001za.
+			if executor.ACLColumnIsNull(d[aclCol]) {
 				return nil, false, errSkipBuiltinRow
 			}
 			var err error

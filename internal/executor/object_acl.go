@@ -279,6 +279,10 @@ func (o *ddlOp) changeColumnACLs(im *catalog.InMemory, t aclTarget, relation []a
 func (o *ddlOp) changeColumnACL(im *catalog.InMemory, t aclTarget, relation []aclItem, attNum int16, spec aclGrantSpec) error {
 	ctx := o.ctx
 	key := catalog.ColumnACLKey(t.table.DBOid, t.obj.OID, attNum)
+	if isInitdbCatalog(t.table) {
+		// PG's attnum (see catalogColumnAttNum) in this database's catalog.
+		key = catalog.ColumnACLKey(tableCatalogHeapDBOid(ctx), t.obj.OID, attNum)
+	}
 	col, stored := columnByAttNum(t.table, attNum)
 	if isInitdbCatalog(t.table) && attNum > 0 {
 		// The virtual table's column at that position is another one.

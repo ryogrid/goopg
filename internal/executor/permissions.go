@@ -196,7 +196,7 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 		if !known {
 			obj, known = relationACLObject(im, p.Table, p.Table.OID), true
 		}
-		return aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table, attNum), want)
+		return aclAnyHeld(im, oid, columnACLObjectFor(ctx, im, obj, p.Table, attNum), want)
 	}
 	column := func(want []privWant, i int) bool { return attribute(want, int16(p.Table.Columns[i].Ordinal+1)) }
 	// all of cols, or any column at all if the statement names none

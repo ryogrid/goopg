@@ -216,7 +216,7 @@ func evalHasColumnPrivilege(args []Datum, ctx *Context, pos int) (Datum, error) 
 		return NullDatum, nil
 	}
 	tblObj := relationACLObject(im, tbl, relOID)
-	if attnum > 0 && aclAnyHeld(im, role, columnACLObject(im, tblObj, tbl, attnum), want) {
+	if attnum > 0 && aclAnyHeld(im, role, columnACLObjectFor(ctx, im, tblObj, tbl, attnum), want) {
 		return NewBoolDatum(true), nil
 	}
 	return NewBoolDatum(aclAnyHeld(im, role, tblObj, want)), nil
@@ -256,7 +256,7 @@ func evalHasAnyColumnPrivilege(args []Datum, ctx *Context, pos int) (Datum, erro
 		if c.Dropped {
 			continue
 		}
-		if aclAnyHeld(im, role, columnACLObject(im, tblObj, tbl, int16(c.Ordinal+1)), want) {
+		if aclAnyHeld(im, role, columnACLObjectFor(ctx, im, tblObj, tbl, int16(c.Ordinal+1)), want) {
 			return NewBoolDatum(true), nil
 		}
 	}
