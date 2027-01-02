@@ -22963,7 +22963,10 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// Domains live in pg_type (typtype='d', classoid 1247). pg_dump picks the
 		// DOMAIN keyword from typtype; the stored pg_description row is
 		// keyword-agnostic. DU-002 slice 146.
-		dom, ok := im.LookupDomain(typeLookupName(s.ObjName), o.ctx.CurrentDatabaseOid)
+		// The domain in its schema when qualified (LookupTypeNameOid), as
+		// typeToDrop looks it up; typeLookupName keeps only a built-in's
+		// schema. M0150-0152.
+		dom, ok := im.LookupDomain(qualifiedTypeName(s.ObjName), o.ctx.CurrentDatabaseOid)
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
@@ -23199,7 +23202,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// the constraint error — then get_domain_constraint_oid
 		// (pg_constraint.c:1391,1427) raises the "for domain" message if the
 		// named constraint isn't found on that domain. M0134-0005ai.
-		dom, ok := im.LookupDomain(typeLookupName(s.ObjName), o.ctx.CurrentDatabaseOid)
+		dom, ok := im.LookupDomain(qualifiedTypeName(s.ObjName), o.ctx.CurrentDatabaseOid) // M0150-0152
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
@@ -23216,7 +23219,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		if constrOID == 0 {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("constraint %q for domain %s does not exist", s.SubName, dom.Name)}
+				Message: fmt.Sprintf("constraint %q for domain %s does not exist", s.SubName, formatTypeName(o.ctx, dom.OID, dom.Name))}
 		}
 		// Ownership check — see the "constraint" case above for the PG oracle
 		// citation and ordering rationale; here it's OBJECT_TYPE ("must be owner

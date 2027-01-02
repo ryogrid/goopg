@@ -391,3 +391,16 @@ func pgTypeofOID(ctx *Context, cat catalog.Catalog, name string) uint32 {
 	}
 	return oid
 }
+
+// formatTypeName is format_type_be for a user type: its name, qualified when
+// its schema is not on the search path (the resolver's spelling), or name
+// when the OID does not resolve. M0150-0152.
+func formatTypeName(ctx *Context, oid uint32, name string) string {
+	if ctx == nil || oid == 0 {
+		return name
+	}
+	if n := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx)).GoopgTypeName(oid); n != "" {
+		return n
+	}
+	return name
+}
