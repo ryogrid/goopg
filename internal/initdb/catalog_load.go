@@ -131,6 +131,11 @@ func (l *catalogLoader) loadRelations() error {
 	// replaySchemaDDLRecords above has repopulated the schema OID map. (Text
 	// search CONFIGURATION — pg_ts_config/config_map, kinds 106-113 — stays on
 	// its bespoke records below until B3.6.)
+	// M0110-0001o: user text search parsers and templates, before the
+	// dictionaries and configurations that name them.
+	if err := reloadUserTSParsersAndTemplatesFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
+		return fmt.Errorf("goopg: pg_ts_parser / pg_ts_template reload: %w", err)
+	}
 	if err := reloadUserTSDictsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		return fmt.Errorf("goopg: pg_ts_dict reload: %w", err)
 	}

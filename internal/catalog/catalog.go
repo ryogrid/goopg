@@ -3481,6 +3481,10 @@ type inMemoryState struct {
 	// pg_dump's getTSConfigurations / dumpTSConfig round-trip them. DU-002
 	// slice 446 (M0119-0004).
 	userTSConfigs []*UserTSConfig
+	// userTSParsers / userTSTemplates hold CREATE TEXT SEARCH PARSER /
+	// TEMPLATE objects (per database, like the dictionaries). M0110-0001o.
+	userTSParsers   []*UserTSParser
+	userTSTemplates []*UserTSTemplate
 
 	// schemas holds the bootstrap schemas every database has (pg_catalog,
 	// public, pg_toast, information_schema), lowercase name → OID. User
@@ -12729,7 +12733,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3601,
 	}
-	pgTSParser.rowsFor = func(*InMemory) [][]string { return pgTSParserRows() }
+	pgTSParser.rowsFor = func(c *InMemory) [][]string { return c.PGTSParserRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_parser"] = pgTSParser
 
 	// pg_ts_template: the same holds for templates.
@@ -12744,7 +12748,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3764,
 	}
-	pgTSTemplate.rowsFor = func(*InMemory) [][]string { return pgTSTemplateRows() }
+	pgTSTemplate.rowsFor = func(c *InMemory) [][]string { return c.PGTSTemplateRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_template"] = pgTSTemplate
 
 	// pg_ts_dict — text-search dictionary catalog (OID 3600). pg_dump's

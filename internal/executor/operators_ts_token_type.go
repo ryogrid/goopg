@@ -4,6 +4,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -64,7 +65,8 @@ func (o *tsTokenTypeOp) Close() error { return nil }
 // checkTSParser reports a parser that does not exist, by its OID or its name.
 func checkTSParser(ctx *Context, v Datum) error {
 	if v.Kind == KindInt {
-		if _, ok := catalog.TSParserByOID(uint32(v.Int)); !ok {
+		im, _ := underlyingInMemory(ctx.Catalog)
+		if _, ok := catalog.TSParserByOID(uint32(v.Int)); !ok && (im == nil || !slices.ContainsFunc(im.ListUserTSParsers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)), func(p *catalog.UserTSParser) bool { return p.OID == uint32(v.Int) })) {
 			return &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for text search parser %d", v.Int)}
 		}
 		return nil
@@ -79,6 +81,6 @@ func checkTSParser(ctx *Context, v Datum) error {
 	} else if len(names) > 2 {
 		return &ExecError{Code: "42601", Message: "improper qualified name (too many dotted names): " + strings.Join(names, ".")}
 	}
-	_, err := lookupTSBuiltin(ctx, "parser", name, catalog.TSParserByName)
+	_, _, _, err := lookupTSParser(ctx, name)
 	return err
 }

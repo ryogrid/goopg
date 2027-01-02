@@ -135,6 +135,12 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
 	case pgTSDictNameNspIndexOID:
 		return btreeIndexKeyMeta{tupleSize: 80, nkeyatts: 2}, true
+	// M0110-0001o: pg_ts_parser 3607 / pg_ts_template 3767 (oid) and 3606 /
+	// 3766 (name + namespace), the shapes of the pg_ts_dict pair.
+	case pgTSParserOidIndexOID, pgTSTemplateOidIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
+	case pgTSParserNameNspIndexOID, pgTSTemplateNameNspIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 80, nkeyatts: 2}, true
 	// B3.4: foreign-data trio — pg_foreign_data_wrapper (112 oid / 548
 	// fdwname), pg_foreign_server (113 oid / 549 srvname), pg_user_mapping
 	// (174 oid / 175 umuser+umserver). All empty placeholders → lazy-root.

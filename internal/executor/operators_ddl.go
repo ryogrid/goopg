@@ -20864,6 +20864,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		return o.execDropSchema(s)
 	case "text search configuration", "text search dictionary":
 		return o.dropTextSearchObjects(s, objType)
+	case "text search parser", "text search template":
+		return o.dropTSParsersOrTemplates(s, objType)
 	}
 
 	// DROP USER / DROP ROLE / DROP GROUP — check catalog role registry.
@@ -22648,6 +22650,10 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		return o.createTSDict(im, s)
 	case "text search configuration":
 		return o.createTSConfig(im, s)
+	case "text search parser":
+		return o.createTSParser(im, s)
+	case "text search template":
+		return o.createTSTemplate(im, s)
 	case "transform":
 		// Register the transform (CREATE TRANSFORM FOR type LANGUAGE lang
 		// (FROM SQL WITH FUNCTION f1 [, TO SQL WITH FUNCTION f2] | ...)) so it

@@ -206,6 +206,16 @@ func (o *valuesOp) Open(ctx *Context) error {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, fetchStatioSequencesRows(ctx, catalog.StatScopeSys))
 		} else if tbl.Name == "pg_statio_user_sequences" && ctx != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, fetchStatioSequencesRows(ctx, catalog.StatScopeUser))
+		} else if (tbl.Name == "pg_ts_parser" || tbl.Name == "pg_ts_template") && tbl.Schema == "pg_catalog" && ctx != nil {
+			// The connecting database's parsers / templates. M0110-0001o.
+			if im, ok := underlyingInMemory(ctx.Catalog); ok && im != nil {
+				db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+				rows := im.PGTSParserRowsForDBOid(db)
+				if tbl.Name == "pg_ts_template" {
+					rows = im.PGTSTemplateRowsForDBOid(db)
+				}
+				o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
+			}
 		} else if tbl.Name == "pg_statistic_ext_data" && tbl.Schema == "pg_catalog" && ctx != nil {
 			// The live rows of the database's pg_statistic_ext_data heap. M0110-0001k.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, pgStatisticExtDataViewRows(ctx))

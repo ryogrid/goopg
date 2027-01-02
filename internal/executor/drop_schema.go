@@ -135,6 +135,18 @@ func (d *foreignDDL) schemaMembers(o *ddlOp, schema string, oid uint32, behavior
 			out = append(out, d.dropTextSearchObject(kind, d.textSearchMember(kind, pgTSDictRelOID, c.OID, c.Name, c.NamespaceOID, c.Owner)))
 		}
 	}
+	for _, p := range d.im.ListUserTSParsers(d.dbOid) {
+		if in(p.NamespaceOID) {
+			const kind = "text search parser"
+			out = append(out, d.dropTSParserOrTemplate(kind, d.textSearchMember(kind, pgTSParserRelOID, p.OID, p.Name, p.NamespaceOID, 0)))
+		}
+	}
+	for _, t := range d.im.ListUserTSTemplates(d.dbOid) {
+		if in(t.NamespaceOID) {
+			const kind = "text search template"
+			out = append(out, d.dropTSParserOrTemplate(kind, d.textSearchMember(kind, pgTSTemplateRelOID, t.OID, t.Name, t.NamespaceOID, 0)))
+		}
+	}
 	for _, op := range d.im.ListUserOperators(d.dbOid) {
 		if in(op.NamespaceOID) {
 			out = append(out, d.dropOperatorObject(o, op))

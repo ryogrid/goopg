@@ -177,7 +177,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
 		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),
-		captureList(&s.userTSDicts), captureList(&s.userTSConfigs),
+		captureList(&s.userTSDicts), captureList(&s.userTSConfigs), captureList(&s.userTSParsers), captureList(&s.userTSTemplates),
 		captureList(&s.amOpMembers), captureList(&s.amProcMembers),
 		captureValues(&s.schemas),
 		captureValues(&s.operatorHeapTIDs), captureValues(&s.collationHeapTIDs), captureValues(&s.conversionHeapTIDs),

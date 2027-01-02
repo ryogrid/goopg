@@ -3110,6 +3110,10 @@ type TSDictOption struct {
 	Value     string
 	IsNumeric bool
 	HasValue  bool
+	// Func is the value read as a (possibly qualified) function name, set
+	// for CREATE TEXT SEARCH PARSER and TEMPLATE, whose options name their
+	// support functions (defGetQualifiedName). M0110-0001o.
+	Func ObjectName `dump:"omitempty"`
 }
 
 // AlterTSDictStmt is `ALTER TEXT SEARCH DICTIONARY name <action>`

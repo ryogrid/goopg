@@ -4522,6 +4522,45 @@ func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 	return nil
 }
 
+// reloadUserTSParsersAndTemplatesFromHeap reloads CREATE TEXT SEARCH PARSER
+// and TEMPLATE objects from the pg_ts_parser (3601) and pg_ts_template (3764)
+// heaps: the rows above the initdb OIDs. M0110-0001o.
+func reloadUserTSParsersAndTemplatesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid uint32) error {
+	db := catalog.NamespaceDBOid(heapDBOid)
+	scan := func(relOID uint32, name string, cols []catalog.Column, load func(executor.Row)) error {
+		rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: relOID, Fork: storage.MainFork}
+		rows, err := scanCatalogHeapRows(mgr, rel, clog, name,
+			func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+				natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+				d := make(executor.Row, len(cols))
+				if derr := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
+					return nil, false, derr
+				}
+				if uint32(d[0].Int) < catalog.FirstUserOID {
+					return nil, false, errSkipBuiltinRow
+				}
+				return d, false, nil
+			})
+		if err != nil {
+			return err
+		}
+		for _, raw := range rows {
+			load(raw.(executor.Row))
+		}
+		return nil
+	}
+	if err := scan(3601, "pg_ts_parser", executor.PGTSParserColumnsPG18(), func(d executor.Row) {
+		cat.LoadTSParser(&catalog.UserTSParser{OID: uint32(d[0].Int), Name: d[1].StringValue(), NamespaceOID: uint32(d[2].Int), DBOid: db,
+			Start: uint32(d[3].Int), Token: uint32(d[4].Int), End: uint32(d[5].Int), Headline: uint32(d[6].Int), LexType: uint32(d[7].Int)})
+	}); err != nil {
+		return err
+	}
+	return scan(3764, "pg_ts_template", executor.PGTSTemplateColumnsPG18(), func(d executor.Row) {
+		cat.LoadTSTemplate(&catalog.UserTSTemplate{OID: uint32(d[0].Int), Name: d[1].StringValue(), NamespaceOID: uint32(d[2].Int), DBOid: db,
+			Init: uint32(d[3].Int), Lexize: uint32(d[4].Int)})
+	})
+}
+
 // reloadUserTSDictsFromHeap is B3.5's text-search-dictionary reload — the
 // generic heap-scan replacement for the retired replayTSDictDDLRecords
 // scanner (RecordKinds 104/105/114/115/116). All six pg_ts_dict columns map

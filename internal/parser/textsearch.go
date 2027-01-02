@@ -33,6 +33,9 @@ func (p *parser) parseCreateTextSearch(pos int) (Stmt, error) {
 			s.TSConfigParser = opt.name
 		case kind == "configuration" && opt.Key == "copy":
 			s.TSConfigCopySource = opt.name
+		case kind == "parser" || kind == "template":
+			opt.Func = opt.name
+			s.TSDictOptions = append(s.TSDictOptions, opt.TSDictOption)
 		default:
 			s.TSDictOptions = append(s.TSDictOptions, opt.TSDictOption)
 		}

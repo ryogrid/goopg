@@ -76,9 +76,13 @@ func (o *ddlOp) createTSDict(im *catalog.InMemory, s *parser.CompatNoopStmt) err
 	if s.TSDictTemplate.Name == "" {
 		return &ExecError{Code: "42P17", Message: "text search template is required"}
 	}
-	tmpl, err := lookupTSBuiltin(o.ctx, "template", s.TSDictTemplate, catalog.TSTemplateByName)
+	tmpl, err := lookupTSTemplate(o.ctx, s.TSDictTemplate)
 	if err != nil {
 		return err
+	}
+	if tmpl.Init == 0 && len(s.TSDictOptions) > 0 {
+		// verify_dictoptions: a template without an init method takes none.
+		return &ExecError{Code: "22023", Message: fmt.Sprintf("text search template \"%s\" does not accept options", s.TSDictTemplate.Name)}
 	}
 	if err := verifyTSDictOptions(tmpl, s.TSDictOptions); err != nil {
 		return err
@@ -138,11 +142,11 @@ func (o *ddlOp) createTSConfig(im *catalog.InMemory, s *parser.CompatNoopStmt) e
 		}
 		cfg.Parser, cfg.Mappings = source.Parser, slices.Clone(source.Mappings)
 	case s.TSConfigParser.Name != "":
-		p, err := lookupTSBuiltin(o.ctx, "parser", s.TSConfigParser, catalog.TSParserByName)
+		oid, _, _, err := lookupTSParser(o.ctx, s.TSConfigParser)
 		if err != nil {
 			return err
 		}
-		cfg.Parser = p.OID
+		cfg.Parser = oid
 	default:
 		return &ExecError{Code: "42P17", Message: "text search parser is required"}
 	}
@@ -194,7 +198,7 @@ func (o *ddlOp) execAlterTSDict(s *parser.AlterTSDictStmt) error {
 				opts = append(opts, opt)
 			}
 		}
-		tmpl, _ := catalog.TSTemplateByOID(d.Template)
+		tmpl, _ := tsTemplateOf(o.ctx, d.Template)
 		if err := verifyTSDictOptions(tmpl, opts); err != nil {
 			return err
 		}

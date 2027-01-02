@@ -240,6 +240,22 @@ func (d *foreignDDL) textSearchMember(kind string, class, oid uint32, name strin
 
 // textSearchDescription is getObjectDescription for a configuration or a dictionary.
 func (d *foreignDDL) textSearchDescription(kind, schema, name string, oid uint32) string {
+	if kind == "text search parser" || kind == "text search template" {
+		// TSParserIsVisible / TSTemplateIsVisible: the first of the name on
+		// the search path.
+		visible := false
+		if kind == "text search parser" {
+			found, _, _, err := lookupTSParser(d.ctx, parser.ObjectName{Name: name})
+			visible = err == nil && found == oid
+		} else {
+			found, err := lookupTSTemplate(d.ctx, parser.ObjectName{Name: name})
+			visible = err == nil && found.OID == oid
+		}
+		if visible {
+			return kind + " " + sqlkeywords.QuoteIdentifier(name)
+		}
+		return kind + " " + quotedName(schema, name)
+	}
 	regType := "regconfig"
 	if kind == tsDictKind {
 		regType = "regdictionary"
@@ -276,6 +292,18 @@ func (d *foreignDDL) matchingMembers(kind string, match func(name string, oid, m
 		for _, t := range d.im.ListUserTSDictsForDBOid(d.dbOid) {
 			if match(t.Name, t.OID, 0) {
 				found = append(found, d.textSearchMember(kind, pgTSDictRelOID, t.OID, t.Name, t.NamespaceOID, t.Owner))
+			}
+		}
+	case "text search parser":
+		for _, p := range d.im.ListUserTSParsers(d.dbOid) {
+			if match(p.Name, p.OID, 0) {
+				found = append(found, d.textSearchMember(kind, pgTSParserRelOID, p.OID, p.Name, p.NamespaceOID, 0))
+			}
+		}
+	case "text search template":
+		for _, t := range d.im.ListUserTSTemplates(d.dbOid) {
+			if match(t.Name, t.OID, 0) {
+				found = append(found, d.textSearchMember(kind, pgTSTemplateRelOID, t.OID, t.Name, t.NamespaceOID, 0))
 			}
 		}
 	}
@@ -514,7 +542,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 				missing = undefinedObject("access method \"%s\" does not exist", am)
 			}
 			m = d.findMember(kind, n.Schema, n.Name, method)
-		case "text search configuration", "text search dictionary":
+		case "text search configuration", "text search dictionary", "text search parser", "text search template":
 			m = d.findMember(kind, n.Schema, n.Name, 0)
 		default:
 			return nil, false, nil

@@ -75,7 +75,7 @@ func textSearchDictionary(im *catalog.InMemory, db, oid uint32) (tsearch.Diction
 		if d.OID != oid {
 			continue
 		}
-		tmpl, _ := catalog.TSTemplateByOID(d.Template)
+		tmpl, _ := im.TSTemplateBehaviour(d.Template, db)
 		dict, err := tsearch.NewDictionary(tmpl.Name, tsOptions(catalog.DeserializeTSDictOptions(d.InitOption)))
 		return dict, tsError(err, 0)
 	}

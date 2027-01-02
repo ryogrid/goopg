@@ -324,8 +324,16 @@ func (o *ddlOp) commentOnNamed(s *parser.CommentOnStmt) error {
 		}
 		class, oid = pgTransformClassOID, tf.OID
 	case "text search parser", "text search template":
-		// Users cannot make any.
-		return missing(s.ObjKind)
+		// A parser or template has no owner: only a superuser may comment
+		// (pg_ts_parser / pg_ts_template, check_object_ownership). M0110-0001o.
+		m, merr := o.namedMember(d, s.ObjKind, s.ObjName, s.ArgTypes, s.UsingMethod)
+		if merr != nil {
+			return merr
+		}
+		class, oid = m.addr.Class, m.addr.OID
+		if o.ctx.NonSuperuserRole != "" {
+			err = insufficientPrivilege("", "must be superuser")
+		}
 	}
 	if err != nil {
 		return err

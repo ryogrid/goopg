@@ -85,17 +85,27 @@ func (c *InMemory) PGTSConfigMapRowsForDBOid(dbOid uint32) (rows [][]string) {
 	return rows
 }
 
-func pgTSParserRows() (rows [][]string) {
+// PGTSParserRowsForDBOid builds the rows of pg_ts_parser for a database: the
+// built-in parser, then those of CREATE TEXT SEARCH PARSER.
+func (c *InMemory) PGTSParserRowsForDBOid(dbOid uint32) (rows [][]string) {
 	for _, p := range tsearch.Parsers() {
 		rows = append(rows, []string{oidRowText(p.OID), p.Name, oidRowText(p.Nsp), oidRowText(p.Start), oidRowText(p.Token),
+			oidRowText(p.End), oidRowText(p.Headline), oidRowText(p.LexType)})
+	}
+	for _, p := range c.ListUserTSParsers(dbOid) {
+		rows = append(rows, []string{oidRowText(p.OID), p.Name, oidRowText(p.NamespaceOID), oidRowText(p.Start), oidRowText(p.Token),
 			oidRowText(p.End), oidRowText(p.Headline), oidRowText(p.LexType)})
 	}
 	return rows
 }
 
-func pgTSTemplateRows() (rows [][]string) {
+// PGTSTemplateRowsForDBOid builds the rows of pg_ts_template for a database.
+func (c *InMemory) PGTSTemplateRowsForDBOid(dbOid uint32) (rows [][]string) {
 	for _, t := range tsearch.Templates() {
 		rows = append(rows, []string{oidRowText(t.OID), t.Name, oidRowText(t.Nsp), oidRowText(t.Init), oidRowText(t.Lexize)})
+	}
+	for _, t := range c.ListUserTSTemplates(dbOid) {
+		rows = append(rows, []string{oidRowText(t.OID), t.Name, oidRowText(t.NamespaceOID), oidRowText(t.Init), oidRowText(t.Lexize)})
 	}
 	return rows
 }
@@ -323,4 +333,180 @@ func (c *InMemory) ListUserTSConfigs(dbOid ...uint32) (out []*UserTSConfig) {
 		}
 	}
 	return out
+}
+
+// UserTSParser is a CREATE TEXT SEARCH PARSER (pg_ts_parser): its support
+// functions by OID; Headline is 0 without one. A parser has no owner.
+// M0110-0001o.
+type UserTSParser struct {
+	OID, NamespaceOID, DBOid             uint32
+	Name                                 string
+	Start, Token, End, Headline, LexType uint32
+}
+
+// UserTSTemplate is a CREATE TEXT SEARCH TEMPLATE (pg_ts_template); Init is 0
+// without one. A template has no owner.
+type UserTSTemplate struct {
+	OID, NamespaceOID, DBOid uint32
+	Name                     string
+	Init, Lexize             uint32
+}
+
+// CreateTSParser registers a parser under a new OID; it fails if the schema
+// has one of that name (pg_ts_parser_prsname_index).
+func (c *InMemory) CreateTSParser(p *UserTSParser, schema string, dbOid ...uint32) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	db, ns := resolveDBOid(dbOid), c.tsNamespaceLocked(schema, dbOid)
+	if c.findTSParserLocked(p.Name, ns, db) != nil {
+		return ErrRenameNameConflict
+	}
+	p.OID, p.NamespaceOID, p.DBOid = c.allocOIDLocked(), ns, db
+	c.userTSParsers = append(c.userTSParsers, p)
+	return nil
+}
+
+// CreateTSTemplate is CreateTSParser for a template.
+func (c *InMemory) CreateTSTemplate(t *UserTSTemplate, schema string, dbOid ...uint32) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	db, ns := resolveDBOid(dbOid), c.tsNamespaceLocked(schema, dbOid)
+	if c.findTSTemplateLocked(t.Name, ns, db) != nil {
+		return ErrRenameNameConflict
+	}
+	t.OID, t.NamespaceOID, t.DBOid = c.allocOIDLocked(), ns, db
+	c.userTSTemplates = append(c.userTSTemplates, t)
+	return nil
+}
+
+// LoadTSParser and LoadTSTemplate register an object read from the catalog.
+func (c *InMemory) LoadTSParser(p *UserTSParser) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userTSParsers = append(slices.DeleteFunc(c.userTSParsers, func(o *UserTSParser) bool { return o.OID == p.OID && o.DBOid == p.DBOid }), p)
+	c.nextOID = max(c.nextOID, p.OID+1)
+}
+
+func (c *InMemory) LoadTSTemplate(t *UserTSTemplate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userTSTemplates = append(slices.DeleteFunc(c.userTSTemplates, func(o *UserTSTemplate) bool { return o.OID == t.OID && o.DBOid == t.DBOid }), t)
+	c.nextOID = max(c.nextOID, t.OID+1)
+}
+
+func (c *InMemory) findTSParserLocked(name string, ns, db uint32) *UserTSParser {
+	for _, p := range c.userTSParsers {
+		if p.DBOid == db && p.NamespaceOID == ns && p.Name == name {
+			return p
+		}
+	}
+	return nil
+}
+
+func (c *InMemory) findTSTemplateLocked(name string, ns, db uint32) *UserTSTemplate {
+	for _, t := range c.userTSTemplates {
+		if t.DBOid == db && t.NamespaceOID == ns && t.Name == name {
+			return t
+		}
+	}
+	return nil
+}
+
+// FindTSParser and FindTSTemplate look in one schema for a user's object.
+func (c *InMemory) FindTSParser(name, schema string, dbOid ...uint32) *UserTSParser {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns := c.schemaOIDInLocked(schema, dbOid)
+	if ns == 0 {
+		return nil
+	}
+	return c.findTSParserLocked(name, ns, resolveDBOid(dbOid))
+}
+
+func (c *InMemory) FindTSTemplate(name, schema string, dbOid ...uint32) *UserTSTemplate {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns := c.schemaOIDInLocked(schema, dbOid)
+	if ns == 0 {
+		return nil
+	}
+	return c.findTSTemplateLocked(name, ns, resolveDBOid(dbOid))
+}
+
+// DropTSParserByOID and DropTSTemplateByOID remove a user's object.
+func (c *InMemory) DropTSParserByOID(oid, dbOid uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userTSParsers = slices.DeleteFunc(slices.Clone(c.userTSParsers), func(p *UserTSParser) bool { return p.OID == oid && p.DBOid == dbOid })
+}
+
+func (c *InMemory) DropTSTemplateByOID(oid, dbOid uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.userTSTemplates = slices.DeleteFunc(slices.Clone(c.userTSTemplates), func(t *UserTSTemplate) bool { return t.OID == oid && t.DBOid == dbOid })
+}
+
+// ListUserTSParsers and ListUserTSTemplates list a database's.
+func (c *InMemory) ListUserTSParsers(dbOid uint32) (out []*UserTSParser) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, p := range c.userTSParsers {
+		if p.DBOid == dbOid {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (c *InMemory) ListUserTSTemplates(dbOid uint32) (out []*UserTSTemplate) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, t := range c.userTSTemplates {
+		if t.DBOid == dbOid {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// TSParserBehaviour is the built-in parser whose functions a parser of
+// oid calls: the built-in one itself, or a user's parser made of its
+// functions (goopg runs only the built-in C functions). ok is false for
+// another.
+func (c *InMemory) TSParserBehaviour(oid, dbOid uint32) (tsearch.ParserRow, bool) {
+	if p, ok := TSParserByOID(oid); ok {
+		return p, true
+	}
+	for _, u := range c.ListUserTSParsers(dbOid) {
+		if u.OID != oid {
+			continue
+		}
+		for _, p := range tsearch.Parsers() {
+			if p.Start == u.Start && p.Token == u.Token && p.End == u.End && p.LexType == u.LexType {
+				return p, true
+			}
+		}
+	}
+	return tsearch.ParserRow{}, false
+}
+
+// TSTemplateBehaviour is TSParserBehaviour for a template: the built-in
+// template with the same lexize function, under the user's OID (its Name
+// stays the built-in one, which names the implementation).
+func (c *InMemory) TSTemplateBehaviour(oid, dbOid uint32) (tsearch.TemplateRow, bool) {
+	if t, ok := TSTemplateByOID(oid); ok {
+		return t, true
+	}
+	for _, u := range c.ListUserTSTemplates(dbOid) {
+		if u.OID != oid {
+			continue
+		}
+		for _, t := range tsearch.Templates() {
+			if t.Lexize == u.Lexize {
+				t.OID, t.Nsp, t.Init = u.OID, u.NamespaceOID, u.Init
+				return t, true
+			}
+		}
+	}
+	return tsearch.TemplateRow{}, false
 }
