@@ -3017,6 +3017,10 @@ type Values struct {
 	// Alias and RTID are of the range table entry of a VirtualSource.
 	Alias string
 	RTID  int32
+	// CTID is set when the statement reads the ctid of this VirtualSource:
+	// the executor then gives each row its catalog heap tuple's TID.
+	// M0150-0146.
+	CTID bool
 }
 
 // plain reports rows without anything below a cast, as those of a bulk INSERT.

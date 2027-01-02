@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // valuesOp emits a fixed sequence of rows produced from literal
@@ -30,6 +31,10 @@ type valuesOp struct {
 	idx    int
 	ctx    *Context
 	schema optimizer.Schema
+	// tids / tidOK are the heap TIDs of a virtual catalog's rows when the
+	// statement reads ctid (virtualCatalogTIDs, M0150-0146).
+	tids  []storage.ItemPointer
+	tidOK []bool
 }
 
 func newValuesOp(plan *optimizer.Values) *valuesOp {
@@ -237,6 +242,10 @@ func (o *valuesOp) Open(ctx *Context) error {
 		} else if tbl.VirtualRows != nil {
 			o.rows = rematerialiseVirtualRows(ctx, o.plan)
 		}
+		o.tids, o.tidOK = nil, nil
+		if o.plan.CTID && o.plan.IsCatalogScan() {
+			o.tids, o.tidOK = virtualCatalogTIDs(ctx, tbl, o.rows)
+		}
 		for _, cells := range o.rows { // a view shows expressions, as pg_indexes
 			for i, c := range cells {
 				if s, ok := c.(*optimizer.StringConst); ok && strings.Contains(s.Value, storedNameText) {
@@ -264,7 +273,11 @@ func (o *valuesOp) Next() (TupleSlot, error) {
 		}
 		row[i] = v
 	}
-	return asSlot(o.schema, row), nil
+	slot := SlotFromRow(o.schema, row)
+	if r := o.idx - 1; r < len(o.tidOK) && o.tidOK[r] {
+		slot.hasCTID, slot.ctidBlock, slot.ctidOff = true, uint32(o.tids[r].Block), o.tids[r].Offset
+	}
+	return slot, nil
 }
 
 // projectOp evaluates the target list against each child row.

@@ -6377,7 +6377,15 @@ func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lat
 	if tbl.Virtual {
 		values := buildVirtualValues(rv.Pos(), tbl, ctx.schema)
 		values.Alias, values.RTID = rv.Alias, rtid
+		values.CTID = scope.ctidWants(rv.Alias, tbl.Name, false)
 		var node Node = values
+		if values.CTID { // a join passes the catalog row's TID up as a column
+			ref := rv.Alias
+			if ref == "" {
+				ref = tbl.Name
+			}
+			node = scope.addCtid(node, &b, ref, rv.Pos())
+		}
 		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
 		}
