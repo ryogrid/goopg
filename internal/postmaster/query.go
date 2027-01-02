@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/executor"
@@ -774,6 +775,12 @@ func (s *Server) writeQueryError(w *libpq.FrameWriter, code errcodes.Code, msg s
 		switch f.Code {
 		case libpq.FieldPosition:
 			if p, err := strconv.Atoi(f.Value); err == nil {
+				// The statement was parsed without its leading blanks
+				// (handleQuery's TrimSpace); PG's cursor position counts
+				// them, as it is an offset in the query string. M0150-0155.
+				if p > 0 {
+					p += len(w.Statement) - len(strings.TrimLeftFunc(w.Statement, unicode.IsSpace))
+				}
 				fields[len(fields)-len(extra)+i].Value = strconv.Itoa(characterPosition(w.Statement, p))
 			}
 		case libpq.FieldDetail:
