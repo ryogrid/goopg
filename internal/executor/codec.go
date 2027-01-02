@@ -1128,6 +1128,20 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		// elemtype=OID(26). The caller (initdb) pre-encodes the entire
 		// blob via oidVectorBytes() and passes it through as KindBytes
 		// so this codec only needs to splice the pre-built buffer.
+		// A value of a user's column is oidvectorin's text ("1 2 3"), as
+		// the cast gives it (vectorIn). M0150-0144.
+		if d.Kind == KindString {
+			fields := strings.Fields(d.StringValue())
+			oids := make([]uint32, len(fields))
+			for i, f := range fields {
+				v, err := strconv.ParseUint(f, 10, 32)
+				if err != nil {
+					return nil, fmt.Errorf("invalid oidvector element %q", f)
+				}
+				oids[i] = uint32(v)
+			}
+			return pgOIDVectorBytes(oids), nil
+		}
 		if d.Kind != KindBytes {
 			return nil, fmt.Errorf("expected bytes for oidvector, got kind %d", d.Kind)
 		}
@@ -1137,6 +1151,18 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		// 2-byte payload elements. The caller (initdb) pre-encodes the
 		// blob via int2VectorBytes() and passes KindBytes through here.
 		// Used by pg_index.indkey and pg_index.indoption.
+		if d.Kind == KindString { // int2vectorin's text, as for oidvector
+			fields := strings.Fields(d.StringValue())
+			vals := make([]int16, len(fields))
+			for i, f := range fields {
+				v, err := strconv.ParseInt(f, 10, 16)
+				if err != nil {
+					return nil, fmt.Errorf("invalid int2vector element %q", f)
+				}
+				vals[i] = int16(v)
+			}
+			return pgInt2VectorBytes(vals), nil
+		}
 		if d.Kind != KindBytes {
 			return nil, fmt.Errorf("expected bytes for int2vector, got kind %d", d.Kind)
 		}
@@ -2354,6 +2380,22 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 			return newStringArenaDatum(sctx, moff, mlen), n, nil
 		}
 		return NewStringDatum(string(payload)), n, nil
+	case "oidvector", "int2vector":
+		// Sibling of encodeValuePGCtx's arms: the ArrayType body (ndim,
+		// dataoffset, elemtype, dim, lbound, then the elements) comes back as
+		// oidvectorout's / int2vectorout's text "1 2 3". Before M0150-0144 it
+		// fell to the default arm and came back as the raw body. Catalog
+		// readers of these columns (oidVectorOf, int2VectorDatumAttnums,
+		// parseOIDVector) take the text form as well.
+		payload, n, err := decodePhysicalPGVarlena(data)
+		if err != nil {
+			return Datum{}, 0, fmt.Errorf("decode %s as varlena: %w", tname, err)
+		}
+		txt, ok := vectorBodyText(tname, payload)
+		if !ok {
+			return Datum{}, 0, fmt.Errorf("decode %s: malformed array", tname)
+		}
+		return NewStringDatum(txt), n, nil
 	case "int2[]", "_int2", "oid[]", "_oid":
 		// R126: system-catalog array columns declared with the array spelling
 		// in their NAME (pg_constraint.conkey/confkey/conpfeqop/…) rather than
@@ -2992,4 +3034,40 @@ func floatTextDatum(text string) Datum {
 		return d
 	}
 	return NewStringDatum(text)
+}
+
+// vectorBodyText is the text of an oidvector or int2vector from its ArrayType
+// body (the varlena payload): the elements separated by one space, "" for the
+// empty array (ndim 0).
+func vectorBodyText(tname string, b []byte) (string, bool) {
+	if len(b) < 12 {
+		return "", false
+	}
+	if binary.LittleEndian.Uint32(b[0:4]) == 0 {
+		return "", true
+	}
+	if len(b) < 20 {
+		return "", false
+	}
+	n := int(binary.LittleEndian.Uint32(b[12:16]))
+	width := 4
+	if tname == "int2vector" {
+		width = 2
+	}
+	if n < 0 || 20+width*n > len(b) {
+		return "", false
+	}
+	out := make([]byte, 0, 6*n)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			out = append(out, ' ')
+		}
+		off := 20 + width*i
+		if width == 2 {
+			out = strconv.AppendInt(out, int64(int16(binary.LittleEndian.Uint16(b[off:]))), 10)
+		} else {
+			out = strconv.AppendUint(out, uint64(binary.LittleEndian.Uint32(b[off:])), 10)
+		}
+	}
+	return string(out), true
 }

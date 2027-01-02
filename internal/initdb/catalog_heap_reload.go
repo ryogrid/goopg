@@ -1437,7 +1437,7 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 				nsOID: uint32(decoded[3].Int),
 				owner: uint32(decoded[4].Int),
 			}
-			r.attnums = parsePGVectorInt16Payload([]byte(decoded[5].StringValue()))
+			r.attnums = int2VectorDatumAttnums(decoded[5])
 			if !decoded[6].IsNull() {
 				v := int(int16(decoded[6].Int))
 				if v >= 0 {
@@ -1508,26 +1508,10 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 	return nil
 }
 
-// parsePGVectorInt16Payload decodes the ArrayType body (post-varlena-header, as
-// returned by the tuple decoder's varlena default arm) of an int2vector written
-// by executor.pgInt2VectorBytes back to its int16 elements. Body layout:
-// ndim(4) dataoffset(4) elemtype(4) dim(4) lbound(4) elem(2)... ; ndim==0 (the
-// empty ArrayType) yields no elements.
-func parsePGVectorInt16Payload(b []byte) []int16 {
-	if len(b) < 12 || binary.LittleEndian.Uint32(b[0:4]) == 0 || len(b) < 20 {
-		return nil
-	}
-	count := int(binary.LittleEndian.Uint32(b[12:16]))
-	out := make([]int16, 0, count)
-	for i, off := 0, 20; i < count && off+2 <= len(b); i, off = i+1, off+2 {
-		out = append(out, int16(binary.LittleEndian.Uint16(b[off:off+2])))
-	}
-	return out
-}
-
 // parsePGCharArrayPayload decodes the ArrayType body of a char[] written by
-// executor.pgCharArrayBytes back to its 1-byte elements. Same header as
-// parsePGVectorInt16Payload but 1-byte contiguous elements.
+// executor.pgCharArrayBytes back to its 1-byte elements: ndim(4)
+// dataoffset(4) elemtype(4) dim(4) lbound(4), then 1-byte contiguous elements;
+// ndim==0 (the empty ArrayType) yields no elements.
 func parsePGCharArrayPayload(b []byte) []byte {
 	if len(b) < 12 || binary.LittleEndian.Uint32(b[0:4]) == 0 || len(b) < 20 {
 		return nil
