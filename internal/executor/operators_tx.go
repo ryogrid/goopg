@@ -495,6 +495,9 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 		o.ctx.AddWarningWithHint("25P01", "SET TRANSACTION can only be used in transaction blocks", "")
 	}
+	if o.stmt.Snapshot != "" {
+		return nil, o.ctx.importSnapshot(o.stmt.Snapshot)
+	}
 	// READ ONLY / READ WRITE: transaction_read_only for the current block
 	// (check_transaction_read_only). M0149-0009a.
 	if o.stmt.ReadOnly || o.stmt.ReadWrite {

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -227,4 +228,50 @@ func IsXactSetting(name string) bool {
 		return true
 	}
 	return false
+}
+
+// importSnapshot is SET TRANSACTION SNAPSHOT (ImportSnapshot): the checks of
+// the transaction, then the manager's of the snapshot. M0110-0001r.
+func (c *Context) importSnapshot(name string) error {
+	s, _ := c.Session.(*BasicSession)
+	if s == nil || c.TxnMgr == nil || c.Tx.Handle == 0 {
+		return nil
+	}
+	if s.modes.snapshotSet || s.SavepointDepth() > 0 {
+		return &ExecError{Code: "25001", Message: "SET TRANSACTION SNAPSHOT must be called before any query"}
+	}
+	if c.Tx.Isolation == transam.IsolationReadCommitted {
+		return &ExecError{Code: "0A000", Message: "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ"}
+	}
+	if err := c.TxnMgr.ImportSnapshot(c.Tx, name, c.CurrentDatabaseOid, XactReadOnly(c)); err != nil {
+		var ie *transam.SnapshotImportError
+		if errors.As(err, &ie) {
+			return &ExecError{Code: ie.Code, Message: ie.Message}
+		}
+		return err
+	}
+	s.modes.snapshotSet = true
+	snap, err := c.TxnMgr.SnapshotFor(c.Tx)
+	if err == nil {
+		c.Snap = snap
+	}
+	return err
+}
+
+// exportSnapshot is pg_export_snapshot(): ExportSnapshot(GetActiveSnapshot()).
+func (c *Context) exportSnapshot() (string, error) {
+	if c.TxnMgr == nil || c.Tx.Handle == 0 {
+		return "", &ExecError{Code: "0A000", Message: "pg_export_snapshot is not supported here"}
+	}
+	if s, ok := c.Session.(*BasicSession); ok && s.SavepointDepth() > 0 {
+		return "", &ExecError{Code: "25001", Message: "cannot export a snapshot from a subtransaction"}
+	}
+	snap := c.Snap
+	if c.Tx.Isolation != transam.IsolationReadCommitted {
+		var err error
+		if snap, err = c.TxnMgr.SnapshotFor(c.Tx); err != nil {
+			return "", err
+		}
+	}
+	return c.TxnMgr.ExportSnapshot(c.Tx, snap, c.CurrentDatabaseOid, XactReadOnly(c))
 }

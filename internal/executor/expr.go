@@ -11733,6 +11733,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "timezone":
 		// AT LOCAL / AT TIME ZONE (M0097-0004, M0149-0001h1a75).
 		return evalTimezoneFunc(x, slot, ctx)
+	case "pg_export_snapshot":
+		// snapmgr.c pg_export_snapshot. M0110-0001r.
+		name, err := ctx.exportSnapshot()
+		if err != nil {
+			return NullDatum, err
+		}
+		return NewStringDatum(name), nil
 	case "pg_get_viewdef":
 		// pg_get_viewdef(view [, …]) → text: the view's defining SELECT.
 		// goopg stores the raw view body (catalog.Table.ViewDef) captured at

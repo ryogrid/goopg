@@ -65,6 +65,10 @@ type Manager struct {
 	// written, for the xact-marker hook.
 	commitWaits commitWaits
 
+	// exports: the snapshots pg_export_snapshot published, by name, until
+	// the exporting transaction ends (snapmgr.c exportedSnapshots). M0110-0001r.
+	exports snapshotExports
+
 	// aeLocked: top-level xids that logged an AccessExclusiveLock
 	// (MarkAccessExclusiveLocked). M0149-0031a.
 	aeLocked sync.Map
@@ -1051,6 +1055,7 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool, w
 	s.firstSnap = nil
 	s.pinnedSnap.Store(false)
 	s.xmin.Store(^uint64(0))
+	m.exports.dropFor(procNum) // AtEOXact_Snapshot removes the exported files
 	s.release()
 	if xid != storage.InvalidTransactionID {
 		m.xactEndFinished.Add(1)

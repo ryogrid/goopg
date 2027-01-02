@@ -78,6 +78,9 @@ type SetTransactionStmt struct {
 	// Deferrable / NotDeferrable: likewise.
 	Deferrable    bool
 	NotDeferrable bool
+	// Snapshot is SET TRANSACTION SNAPSHOT 'id' (ImportSnapshot); "" for the
+	// other forms. M0110-0001r.
+	Snapshot string `dump:"omitempty"`
 }
 
 func (s *SetTransactionStmt) Pos() int  { return s.pos }

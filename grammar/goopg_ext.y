@@ -1020,6 +1020,14 @@ set_transaction_stmt:
 				st.Deferrable, st.NotDeferrable = m.def, m.defSet && !m.def
 				$$ = st
 			}
+	/* gram.y set_rest_more: TRANSACTION SNAPSHOT Sconst (ImportSnapshot).
+	   M0110-0001r. */
+	| SET set_scope TRANSACTION SNAPSHOT SCONST
+			{
+				st := NewSetTransactionStmt(0, "", $2)
+				st.Snapshot = $5
+				$$ = st
+			}
 	/* gram.y's set_rest: SESSION CHARACTERISTICS AS TRANSACTION. SESSION is read
 	   as the scope here, since it is one in SET SESSION characteristics = 1. */
 	| SET set_scope CHARACTERISTICS AS TRANSACTION tx_mode_list
