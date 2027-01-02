@@ -210,12 +210,17 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		// see the live index throughout the build; the plain form rebuilds
 		// in place instead, under a real ACCESS EXCLUSIVE lock on the index
 		// for the whole duration (see rebuildIndex). M0122-0007.
-		if o.stmt.Concurrently {
+		start := rusageNow()
+		if o.stmt.Concurrently && (idx.Table == nil || !idx.Table.Temp) {
 			if err := o.rebuildIndexConcurrently(idx, o.stmt.Pos()); err != nil {
 				return nil, err
 			}
-		} else if err := o.rebuildIndex(idx, o.stmt.Pos()); err != nil {
-			return nil, err
+			o.info(fmt.Sprintf("index \"%s.%s\" was reindexed", cmp.Or(idx.Schema, "public"), idx.Name), start.show()+".")
+		} else {
+			if err := o.rebuildIndex(idx, o.stmt.Pos()); err != nil {
+				return nil, err
+			}
+			o.infoIndex(idx.Name, start)
 		}
 	case "TABLE":
 		cat := ctxPlanCatalog(o.ctx)
@@ -509,17 +514,25 @@ func (o *reindexOp) noticeIfNothingReindexed(tbl *catalog.Table, relname string)
 // rebuildTableIndexes rebuilds every btree index on tbl. Used by plain
 // REINDEX TABLE. M0122-0007.
 func (o *reindexOp) rebuildTableIndexes(tbl *catalog.Table, pos int) error {
-	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+	// reindex_relation's REINDEX_REL_PROCESS_TOAST: the TOAST table's index
+	// is rebuilt with the table's own, before them. M0095-0004n2c.
+	if !o.keepToast {
+		start := rusageNow()
+		if err := rebuildToastIndex(o.ctx, tbl, false); err != nil {
+			return err
+		}
+		if name := o.toastIndexName(tbl, false); name != "" {
+			o.infoIndex(name, start)
+		}
+	}
+	for _, idx := range o.indexesByOID(tbl) {
+		start := rusageNow()
 		if err := o.rebuildIndex(idx, pos); err != nil {
 			return err
 		}
+		o.infoIndex(idx.Name, start)
 	}
-	// reindex_relation's REINDEX_REL_PROCESS_TOAST: the TOAST table's index
-	// is rebuilt with the table's own. M0095-0004n2c.
-	if o.keepToast {
-		return nil
-	}
-	return rebuildToastIndex(o.ctx, tbl, false)
+	return nil
 }
 
 // rebuildIndexConcurrently is REINDEX INDEX CONCURRENTLY's physical rebuild:
@@ -755,6 +768,7 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	if tbl.Temp {
 		return o.rebuildTableIndexes(tbl, pos)
 	}
+	start := rusageNow()
 	idxs := o.concurrentlyReindexableIndexes(tbl, true)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
 	if err := o.lockTableForConcurrentReindex(tblRel); err != nil {
@@ -794,7 +808,21 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	// ReindexRelationConcurrently rebuilds the TOAST table's index with the
 	// table's own (it adds the toast relation's indexes to the list).
 	// M0095-0004n2d1, M0095-0004n2d3.
-	return rebuildToastIndex(o.ctx, tbl, !tbl.Temp)
+	if err := rebuildToastIndex(o.ctx, tbl, !tbl.Temp); err != nil {
+		return err
+	}
+	// Its report, at the end: each index qualified, the TOAST one last, then
+	// the table with the rusage. M0150-0158.
+	if o.verbose() {
+		for _, idx := range idxs {
+			o.info(fmt.Sprintf("index \"%s.%s\" was reindexed", cmp.Or(tbl.Schema, "public"), idx.Name), "")
+		}
+		if name := o.toastIndexName(tbl, true); name != "" {
+			o.info(fmt.Sprintf("index \"%s\" was reindexed", name), "")
+		}
+		o.info(fmt.Sprintf("table \"%s.%s\" was reindexed", cmp.Or(tbl.Schema, "public"), tbl.Name), start.show()+".")
+	}
+	return nil
 }
 
 // buildIndexShadow physically builds idx's would-be-rebuilt btree contents
@@ -1028,10 +1056,13 @@ func (o *reindexOp) reindexTables(oids []uint32) error {
 			continue // dropped in the meantime
 		}
 		var err error
-		if o.stmt.Concurrently {
-			err = o.rebuildTableIndexesConcurrently(tbl, o.stmt.Pos())
+		if o.stmt.Concurrently && !tbl.Temp {
+			err = o.rebuildTableIndexesConcurrently(tbl, o.stmt.Pos()) // reports itself
 		} else {
 			err = o.rebuildTableIndexes(tbl, o.stmt.Pos())
+			if err == nil && len(o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)))+len(o.toastIndexName(tbl, false)) > 0 {
+				o.infoTable(tbl) // reindex_relation returned true: it had an index
+			}
 		}
 		if err != nil {
 			return err
@@ -1086,8 +1117,14 @@ func (o *reindexOp) reindexPartitions(tbl *catalog.Table, root *catalog.Index) e
 		if o.stmt.Concurrently {
 			rebuild = o.rebuildIndexConcurrently
 		}
+		start := rusageNow()
 		if err := rebuild(idx, o.stmt.Pos()); err != nil {
 			return err
+		}
+		if o.stmt.Concurrently && idx.Table != nil && !idx.Table.Temp {
+			o.info(fmt.Sprintf("index \"%s.%s\" was reindexed", cmp.Or(idx.Schema, "public"), idx.Name), start.show()+".")
+		} else {
+			o.infoIndex(idx.Name, start)
 		}
 	}
 	return nil
