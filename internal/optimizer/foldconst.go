@@ -425,10 +425,22 @@ func (f *folder) foldPlan(node Node) {
 	switch n := node.(type) {
 	case *Filter:
 		if n.Predicate != nil {
+			if v := singleRowValues(n.Child); v != nil { // pull_up_simple_values, M0150-0147
+				n.Predicate = pullUpValuesRow(n.Predicate, f.valuesRowLiterals(v), v.Output())
+			}
 			n.Predicate = f.fold(n.Predicate)
 		}
 		f.foldPlan(n.Child)
 	case *Project:
+		if v := singleRowValues(n.Child); v != nil { // pull_up_simple_values, M0150-0147
+			lits, out := f.valuesRowLiterals(v), v.Output()
+			for i := range n.orderBy {
+				n.orderBy[i].Expr = pullUpValuesRow(n.orderBy[i].Expr, lits, out)
+			}
+			for i, t := range n.Targets {
+				n.Targets[i] = pullUpValuesRow(t, lits, out)
+			}
+		}
 		for i := range n.orderBy {
 			n.orderBy[i].Expr = f.fold(n.orderBy[i].Expr)
 		}

@@ -445,6 +445,8 @@ var exprSwitchInventory = map[string]walkerRole{
 	// nl_index_join.go:cloneExprShiftIdx. Fail-closed by construction:
 	// OnUnknown refuses and any refusal aborts the round-trip proof.
 	"upper_narrow_gate.go:remapExprIndices": nonRecursiveClassifier,
+	// M0150-0147: which folded VALUES cells are literals; no descent.
+	"values_pullup_fold.go:(folder).valuesRowLiterals": nonRecursiveClassifier,
 }
 
 // exprSwitchSites runs the census: every package function whose body holds a
