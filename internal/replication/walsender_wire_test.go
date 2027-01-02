@@ -23,6 +23,7 @@ import (
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // writeStartupPacket encodes a regular protocol-3.0 StartupMessage to w. Copy
@@ -73,6 +74,16 @@ func startReplicationTestServerFull(t *testing.T) (string, *xlog.Slots, *xlog.Wr
 // `<NN>.history` file in the spot the server reads from.
 func startReplicationTestServerWithDir(t *testing.T) (string, *xlog.Slots, *xlog.Writer, string, func()) {
 	t.Helper()
+	// A throwaway server needs no durability. With fsync on, one slot save or
+	// WAL flush could take seconds when other test binaries load the disk
+	// (the units gate runs packages in parallel): the client's 5 s read
+	// deadline expired and Run, waiting for that connection, missed the 2 s
+	// stop window (M0150-0164, reproduced under a dd+sync load: 16 of 30
+	// runs). Test clusters run with fsync=off for the same reason; these
+	// tests are not parallel, so the process-wide switch is theirs while
+	// they run.
+	file.SetFsync(false)
+	t.Cleanup(func() { file.SetFsync(true) })
 	dataDir := t.TempDir()
 	slots, err := xlog.OpenSlots(dataDir)
 	if err != nil {
