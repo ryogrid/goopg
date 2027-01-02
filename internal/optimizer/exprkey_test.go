@@ -192,6 +192,7 @@ var keyInsensitiveFields = map[string]string{
 	"parser.FuncCall.WithinGroupPos": "source offset, error-position only (M0134-0001 P3b)",
 	"parser.FuncCall.VariadicArray":  "Args and Variadic hold its elements",
 	"parser.FuncCall.SQLSyntax":      "equal() ignores funcformat (COMPARE_COERCIONFORM_FIELD)",
+	"parser.FuncCall.CatalogWritten": "set on systemCall's dispatch copy only; names the function in an error (M0150-0136)",
 	"parser.CastExpr.Assignment":     "set only on the whole expression of a PL/pgSQL assignment",
 }
 

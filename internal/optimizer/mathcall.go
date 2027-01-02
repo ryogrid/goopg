@@ -51,6 +51,12 @@ func resolveMathCall(fc *FuncCall, x *parser.FuncCall, cat catalog.Catalog) (err
 	if called.Schema != "" && called.Schema != "pg_catalog" || fc.ReturnType != "" || fc.Op != nil || fc.Star {
 		return nil
 	}
+	// A call written pg_catalog.name, or one the grammar makes of SQL syntax
+	// (TRIM, SUBSTRING …: SystemFuncName), names pg_catalog's function, and
+	// so does the error for types none of its overloads takes. M0150-0136.
+	if called.Schema == "" && (x.CatalogWritten || x.SQLSyntax) {
+		called.Schema = "pg_catalog"
+	}
 	if x.VariadicArray != nil || slices.Contains(x.Variadic, true) {
 		// Only for the functions called by OID: goopg knows too little of the others.
 		called, whole := *fc, x.VariadicArray == nil

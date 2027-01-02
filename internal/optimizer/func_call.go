@@ -95,6 +95,7 @@ func systemCall(x *parser.FuncCall) *parser.FuncCall {
 	}
 	c := *x
 	c.Name.Schema = ""
+	c.CatalogWritten = true
 	return &c
 }
 

@@ -717,6 +717,10 @@ type FuncCall struct {
 	// SQLSyntax is COERCE_SQL_SYNTAX: the call was written with keywords, as
 	// x AT TIME ZONE z.
 	SQLSyntax bool `dump:"omitempty"`
+	// CatalogWritten: the call was written pg_catalog.name and the planner's
+	// dispatch by name has dropped the schema (optimizer systemCall); an error
+	// still names the function as written (func_signature_string). M0150-0136.
+	CatalogWritten bool `dump:"-"`
 }
 
 // ExplicitArray reports whether the last argument was marked VARIADIC and is
