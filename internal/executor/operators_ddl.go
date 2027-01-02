@@ -17122,6 +17122,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if s.Leakproof && o.ctx.NonSuperuserRole != "" {
 		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "only superuser can define a leakproof function"}
 	}
+	if err := checkRoutineSignature(o.ctx, s.Args, s.ReturnType); err != nil {
+		return err
+	}
 	// Validate SQL function body when check_function_bodies=on (default).
 	if lang == "sql" && !s.BeginAtomic {
 		// $n numbers the input parameters only (M0146-0165).
@@ -17998,6 +18001,10 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			return &ExecError{Code: "0A000", Pos: s.Pos(),
 				Message: "CREATE TABLE is not yet supported in unquoted SQL function body"}
 		}
+	}
+	// ProcedureCreate's signature checks (OUT parameters). M0150-0162.
+	if err := checkRoutineSignature(o.ctx, s.Args, parser.ColumnType{}); err != nil {
+		return err
 	}
 	// Validate SQL body: check if a CALL targets a procedure with output args.
 	// PG rejects this at function-creation time for SQL functions.
