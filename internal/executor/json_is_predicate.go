@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/utils/mb"
@@ -85,7 +86,7 @@ func evalJSONIsPredicate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Da
 		res = validateJSONText(ctx, text) == nil
 	}
 	if res && unique {
-		res = jsonKeysUnique(text)
+		res = jsonEscapesDecodable(text) && jsonKeysUnique(text)
 	}
 	return NewBoolDatum(res), nil
 }
@@ -110,6 +111,73 @@ func jsonFirstTokenKind(s string) byte {
 		}
 	}
 	return 0
+}
+
+// jsonEscapesDecodable reports that every \u escape in the strings of the
+// valid JSON text s can be de-escaped. json_validate checks unique keys with
+// a lexer that de-escapes every string (need_escapes), and json_lex_string
+// then refuses \u0000 ("unsupported Unicode escape sequence") and a
+// surrogate that is not a high one followed at once by a low one, which
+// makes IS JSON … WITH UNIQUE KEYS false. M0150-0151.
+func jsonEscapesDecodable(s string) bool {
+	inString := false
+	pendingHigh := false // the previous escape was a high surrogate
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			if pendingHigh {
+				return false
+			}
+			inString = false
+			continue
+		}
+		if c != '\\' || i+1 >= len(s) {
+			if pendingHigh {
+				return false
+			}
+			continue
+		}
+		i++
+		if s[i] != 'u' {
+			if pendingHigh {
+				return false
+			}
+			continue
+		}
+		if i+4 >= len(s) {
+			return false
+		}
+		v, err := strconv.ParseUint(s[i+1:i+5], 16, 32)
+		if err != nil {
+			return false
+		}
+		i += 4
+		switch {
+		case v == 0:
+			return false
+		case v >= 0xD800 && v <= 0xDBFF:
+			if pendingHigh {
+				return false
+			}
+			pendingHigh = true
+		case v >= 0xDC00 && v <= 0xDFFF:
+			if !pendingHigh {
+				return false
+			}
+			pendingHigh = false
+		default:
+			if pendingHigh {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // jsonKeysUnique is json_validate's check_unique_keys pass over a valid JSON

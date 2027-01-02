@@ -223,15 +223,24 @@ func jsonIsPredicateArg(cat catalog.Catalog, fc *FuncCall) error {
 			base = d.Base
 		}
 	}
-	if !base.IsArray {
+	// The internal "char" (OID 18, typcategory Z) is not a string type to
+	// transformJsonParseArg; goopg's name for it is "char" without a typmod
+	// (bare CHAR always carries its length, pgTypeofDisplayName). M0150-0151.
+	internalChar := !base.IsArray && strings.EqualFold(base.Name, "char") && len(base.Args) == 0
+	if !base.IsArray && !internalChar {
 		switch strings.ToLower(base.Name) {
 		case "", UnknownTypeName, "text", "varchar", "bpchar", "char", "name", "citext", "json", "jsonb", "bytea":
 			return nil
 		}
 	}
-	display := catalog.ArgTypeDisplayAlias(t.Name)
-	if t.IsArray {
-		display += "[]"
+	// format_type_be of the operand's own type (a domain by its name).
+	display := pgTypeofDisplayName(catalog.Type{Name: t.Name, IsArray: t.IsArray, Args: t.Args})
+	if oid := domainOf(cat, fc.Args[0]).Type; oid != 0 { // a column over a domain
+		if c := domainCatalog(cat); c != nil {
+			if name := c.GoopgTypeName(oid); name != "" {
+				display = name
+			}
+		}
 	}
 	return &PlanError{Code: "42804", Message: fmt.Sprintf("cannot use type %s in IS JSON predicate", display)}
 }
