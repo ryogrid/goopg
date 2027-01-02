@@ -46,16 +46,19 @@ loop.
      work, before implementing a blocker write `Path-to-TAP: <TAP test> ←
      <blocker> ← … ← <task>` in the working_set and confirm each link is a
      proven requirement of the TAP test passing (see the ANTI-DETOUR RULE in
-     fix_plan.md item 10). Defects found "nearby" are filed, not worked. For
+     fix_plan.md item 10). Defects found "nearby" are recorded in
+     `.ralph/deferral_ledger.md` only, not filed as tasks and not worked. For
      a TAP port, a chain of fixable code defects longer than 3 links is NOT a
      detour; a link that is M0148, an owner-held/frozen task, or another
      milestone's completion IS a detour. Skip detours and take the next M0149
      task in file order.
-   - **Where nearby findings go (owner, 2026-12-12):** only a *proven* blocker
-     is filed as a child inside `## M0149`. Every other finding made while
-     working a TAP port is filed in `## M0150 — correctness backlog` as
-     `M0150-NNNN` with `Parent: none` and an `Origin: <task-id>` line (an S2
-     also gets its escalation block). When M0149 has no selectable task, go on
+   - **Where nearby findings go:** only a *proven* blocker — one whose fix
+     is necessary to close the ancestor task being worked — is filed as a
+     child of that task. Every other finding, TAP or not, is recorded only
+     as a row in `.ralph/deferral_ledger.md`: do not file it as a new task
+     and do not fix nearby unimplemented areas or defects in the order they
+     happen to be noticed (mandatory S2 filing/escalation still applies
+     where S2 itself requires it). When M0149 has no selectable task, go on
      to the next milestone in the item-10 order; do not report BLOCKED for it.
 6. Use parallel subagents for complex tasks (max 8 concurrent; default to 2-4)
 7. Run tests after each implementation

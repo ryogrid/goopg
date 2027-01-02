@@ -332,9 +332,27 @@ it to hold the lineage.)
    remaining walls are the leaf-count/lateral classes owned by
    M0145-0003/0010, so these are NOT selectable work (archive 013).
 9. **M0143 remaining tasks: DISCHARGED** (milestone complete; archive 014).
-10. M-NIGHTLY open items, then the pre-existing milestones
-    (M0119 → **M0147** → the already-filed M0122 tasks → **M0149** →
-    **M0095/M0110** → **M0150** → M0131 → M0134 → M0135/M0136).
+10. M-NIGHTLY open items, then the filed TAP-port tasks first
+    (**M0149** → **M0095/M0110**), then **M0147**, then regress digestion
+    in order (**M0134** in file order), then the remaining pre-existing
+    milestones (M0119 → the already-filed M0122 tasks → **M0150** →
+    M0131 → M0135/M0136).
+    **TAP-close priority.** While any filed TAP-port task (M0149,
+    M0095, M0110, including their proven-blocker children) is selectable,
+    work it before every other item-10 milestone: the goal is to close
+    every filed TAP port. The M0110-0001 lineage is re-opened for this
+    purpose — its open children (0001j, 0001k, 0001m, and any proven
+    blocker filed under it) are selectable, and the root returns for its
+    close-out run once they are `[x]`; the earlier lineage-budget park
+    does not gate them. TAP tasks parked `[!]` solely on an owner
+    architecture decision or on held M0148 stay parked and are skipped,
+    never selected on the assumption the blocker will be removed; they do
+    not block the advance below. Once no selectable TAP-port task remains,
+    take any selectable **M0147** task, then digest the regress cases in
+    order under **M0134** (file order, skipping entries marked PARKED)
+    before returning to M0150 or the other milestones above. (M0146-0007
+    regress-fidelity slices stay below item 10 under the S7 carve-out;
+    they are not the regress-digestion queue.)
     **Rank (owner 2026-12-12):** M0149, M0095, M0110 and M0150 tasks and all
     their descendants inherit item-10 rank; the S7 correctness-only carve-out
     does not demote them. An "M0149 task" means a task block inside
@@ -362,25 +380,36 @@ it to hold the lineage.)
     `recovery/t/` or `subscription/t/` TAP test (74 ports + 9 re-ports of
     the shortcut ports); every proven blocker is filed as a `Kind: impl`
     child at its ascending ID position (a non-prefix child immediately after
-    its parent); any other finding is filed under `## M0150` with
-    `Parent: none` and `Origin: <task-id>` (owner 2026-12-12).
+    its parent); any other finding is recorded only as a row in
+    `.ralph/deferral_ledger.md` (see the anti-detour rule below) and is
+    not filed as a new task.
     A task with an open descendant is not selected itself — take its first
     open descendant in file order (depth-first); the parent returns for its
     close-out run once all descendants are `[x]`. One task per loop. A
     deferral-ledger row never completes or parks an M0149 task. Movement
     uses the `tap` instrument (`tap <test> assertions a/n→b/n`).
-    **ANTI-DETOUR RULE (owner decision 2026-11-23).** The goal of every
+    **ANTI-DETOUR RULE (owner decision 2026-11-23).** This rule applies
+    to every selected task, TAP or not: fix only what is proven necessary
+    to close the selected (ancestor) task; anything else noticed on the
+    way is recorded in `.ralph/deferral_ledger.md` and left alone. The
+    goal of every
     M0149 task is ONE thing: the upstream TAP test it names passes against
     PG 18.3 (`tap` Movement). Fixing a blocker is allowed ONLY when the
     selected TAP test (or its mixed PG-node run) cannot pass without it.
     A defect that is merely *found nearby* (client-tool conformance such as
     `psql \l+`, regress-suite diffs, other types' output/labels, WRONG
-    RESULTS in features the TAP test never touches) is filed (S2 where it
-    applies) and is NOT selected under M0149. A task whose entry says
+    RESULTS in features the TAP test never touches) is NOT fixed and NOT
+    selected under M0149. Unless fixing it is proven necessary to close
+    the ancestor task being worked, record it only as a row in
+    `.ralph/deferral_ledger.md` and move on — do not file it as a new
+    task and do not fix nearby unimplemented areas or defects in the
+    order they happen to be noticed. (Mandatory S2 filing/escalation for
+    data-loss, wrong-result, or shared-resource-corruption defects still
+    applies where S2 itself requires it.) A task whose entry says
     "found nearby", "not a proven <test> blocker", "not a TAP prerequisite",
     or names a regress/isolation case rather than a TAP test is a detour too:
-    file it, record it in `Skip-rationale:`, and take the next M0149 task in
-    file order. Never select a task on the assumption that its blocker will
+    record it in `.ralph/deferral_ledger.md` and in `Skip-rationale:` as
+    `detour`, and take the next M0149 task in file order. Never select a task on the assumption that its blocker will
     be removed. Before selecting any
     `Kind: impl` child, the loop writes in working_set `Path-to-TAP:` one
     line `<TAP test> ← <blocker> ← … ← <task>` and checks each arrow is a
@@ -3190,7 +3219,7 @@ Already complete within M0110 (detail in git history): **M0110-0004** pg_resetwa
 (RW-001..004 PASS), **M0110-0007 / M0110-0010** B-tree split & vacuum sibling
 prev-link fixes.
 
-- [!] **M0110-0001 — pg_dump TAP**.
+- [ ] **M0110-0001 — pg_dump TAP** (re-opened by owner for TAP-close priority; open children 0001j/0001k/0001m first, then this close-out).
   Kind: recon
   Parent: none
   - **ESCALATION 2026\-12\-23 \(lineage budget, Rule A\)\.** The last five
@@ -21983,92 +22012,119 @@ completion path.
     - A committed, checkpointed temp table with an index survives an immediate crash as nothing: after restart no tt / tt\_pkey rows, the regular table intact, a new temp table fine\.
     - TestTempRelationPgClassNamespace; TestPort\_Temp\* pass\.
   - Movement: regress temp 51→32 is inventory catch\-up \(32 on a HEAD build\)\.
-- [ ] **M0150-0125 — an unqualified reference to a NATURAL JOIN's merged column is "ambiguous"** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
+- [x] **M0150-0125 — an unqualified reference to a NATURAL JOIN's merged column is "ambiguous"** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a40
   - Proof: `create table t1 \(a int, b text\); create table t2 \(a int, e int\); select a, t2\.a from t1 natural join t2` — PG returns both columns \(the bare `a` is the merged join column\); goopg raises 42702 `column reference "a" is ambiguous`\. `\.\.\. join t2 using \(a\)` resolves correctly\.
   - Scope: the planner's column resolution must treat NATURAL's common columns as merged join columns, as it does for USING \(transformFromClauseItem builds the same USING list for NATURAL\)\.
-- [ ] **M0150-0126 — RETURNING lists send no RowDescription origins** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
+  - Done 2027\-01\-02 \(stale\): at HEAD the bare `a` of `t1 natural join t2` resolves to the merged column on inner, LEFT, RIGHT and FULL joins, in WHERE / GROUP BY / window / prepared statements; fixed by owner work 49950cd5e \(P16\-7, analyzer\.JoinColumns keeps the names NATURAL merges\)\. RowDescription origins of the merged column also match PG \(left input for inner, right for RIGHT, none for FULL\)\. Pin: TestTargetListOrigins NATURAL cases\.
+- [x] **M0150-0126 — RETURNING lists send no RowDescription origins** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a40
   - Proof: `insert into t1 values \(1, 'x'\) returning a, b` — PG's RowDescription carries t1 / attnum for `a` and `b` \(transformReturningList calls markTargetListOrigins\); goopg sends 0 / 0 \(stampTargetOrigins covers SELECT only\)\.
   - Scope: stamp the RETURNING schema of INSERT / UPDATE / DELETE / MERGE in planWithRtableSize, the target relation being the origin of its own columns\.
-- [ ] **M0150-0127 — a subscript of a grouped array column fails: "unsupported expression \*parser\.ArraySubscriptExpr"** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked\)
+  - Done 2027\-01\-02: optimizer/target\_origins\.go returningOrigins — the RETURNING list of INSERT / UPDATE / DELETE / MERGE gets markTargetListOrigins' origins \(target under its alias and OLD / NEW or the RETURNING WITH names; UPDATE FROM / DELETE USING after it, MERGE source before it\); a data\-modifying CTE takes its RETURNING origins; a whole\-row reference is \(relation, 0\) in SELECT and RETURNING\.
+    - Evidence: a libpq PQftable / PQftablecol probe of 20 statements \(simple and extended protocol\) is identical to PG 18\.3\.
+    - Pin: TestTargetListOrigins RETURNING and whole\-row cases\.
+- [x] **M0150-0127 — a subscript of a grouped array column fails: "unsupported expression \*parser\.ArraySubscriptExpr"** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: `create table it\(c int\[\]\); select c\[1\] from it group by c` errors on goopg \(also `c\[1\]\+0`\); PG returns the element\.
   - Scope: resolveExprAfterAggregate has no ArraySubscriptExpr arm; resolve the base against the grouped columns and build array\_subscript / array\_slice as resolveExpr does\.
-- [ ] **M0150-0128 — array\_dims / array\_ndims / array\_length treat a multidimensional array as one dimension** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked; wrong results\)
+  - Done 2027\-01\-02 \(stale\): at HEAD subscripts and slices of grouped array columns \(1\-D and 2\-D, in targets, HAVING, ORDER BY, with a grouped subscript column\) return the output of PG 18\.3 byte for byte, and `group by c\[1\]` with `c\[2\]` errors as in PG; fixed by owner work eb0999633 \(P15\-34, subscripts resolved after GROUP BY\)\. Pin: TestPort\_GroupedArraySubscript \(c0385e02c\)\.
+- [x] **M0150-0128 — array\_dims / array\_ndims / array\_length treat a multidimensional array as one dimension** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked; wrong results\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: `select array\_dims\('\{\{1,2\},\{3,4\}\}'::int\[\]\), array\_ndims\(\.\.\.\), array\_length\(\.\.\., 1\)` gives `\[1:4\] \| 1 \| 4` on goopg; PG gives `\[1:2\]\[1:2\] \| 2 \| 2` \(cardinality 4 matches\)\. The constructor `array\[\[1,2\],\[3,4\]\]` gives the same\.
   - Scope: the array functions read the element list without the dimension metadata \(arrayfuncs\.c array\_dims / array\_ndims / array\_length read ARR\_NDIM / ARR\_DIMS\)\.
-- [ ] **M0150-0129 — `json::text::int` returns the text instead of raising 22P02** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked; wrong results\)
+  - Done 2027\-01\-02 \(stale\): at HEAD array\_dims / array\_ndims / array\_length / array\_lower / array\_upper return the output of PG 18\.3 for a 2\-D literal, the constructor, explicit lower bounds, a 3\-D array, an empty array and a stored column, also after a restart; fixed by owner work fc9308e10 \(P17\-33, arrays keep their dimensions and lower bounds\)\. Pin: TestPort\_ArrayDimsMultidim \(bf76e8e64\)\.
+- [x] **M0150-0129 — `json::text::int` returns the text instead of raising 22P02** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked; wrong results\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: `create table gp\(j json\); insert into gp values \('\{\}'\); select j::text::int from gp` gives `\{\}` on goopg \(HEAD too\); PG raises `invalid input syntax for type integer: "\{\}"`\.
   - Scope: the text→int4 cast over a json\-derived value skips int4in; check the evalCast arm for a json/text source \(the "missing evalCast arm" class\)\.
-- [ ] **M0150-0130 — a VALUES column of point is typed text** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked\)
+  - Done 2027\-01\-02: not json at all — any text starting with `\{` cast to int2 / int4 / int8 / float4 / float8 came back unchanged \(`'\{\}'::int` too\), because evalCast passes a `\{` string through for callers that name an array column by its element type \(M0097\-0063\)\. scalarNumericBraceIn runs the scalar input function where the target is known to be no array: an explicit CastExpr \(castValue\), typedFieldInput \(CoerceViaIO casts of PL/pgSQL SELECT INTO / EXECUTE INTO, record fields\), assignCoerceBase and inputOfOtherType \(PL/pgSQL assignment\)\.
+    - Evidence: 30 probe statements identical to PG 18\.3, array casts and stores unchanged; regress A/B against a HEAD build identical on 14 cases \(int2 int4 int8 float4 float8 arrays json jsonb rowtypes domain plpgsql strings numeric\)\.
+    - Pin: TestPort\_ScalarBraceCast\. Residual pass\-through for other evalCast callers: ledger row\.
+- [x] **M0150-0130 — a VALUES column of point is typed text** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: `select x from \(values \(point\(1,1\)\)\) v\(x\) order by x <\-> point\(0,0\)` fails `operator does not exist: text <\-> point` on goopg; PG returns the row\. ORDER BY / DISTINCT over such a column therefore skip the 42883 check\.
   - Scope: the VALUES column type comes from the first row's expression type; point\(\) returns text there \(exprType has no arm for the geometric constructors\)\.
-- [ ] **M0150-0131 — domain\-array and whole\-row EXPRESSIONS keep the base type on the wire** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  - Done 2027\-01\-02 \(stale\): at HEAD a VALUES column of point / box / circle / polygon / path has that type; `order by x <\-> point\(0,0\)` works and DISTINCT / UNION raise the missing\-equality\-operator error, all identical to PG 18\.3; fixed by owner work \(P15\-7 / P15\-9 geometric input and functions\)\. Pin: TestPort\_ValuesGeometricColumnType\.
+- [x] **M0150-0131 — domain\-array and whole\-row EXPRESSIONS keep the base type on the wire** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof \(psql \\gdesc vs PG 18\.3\): `c\[1:1\]` and `coalesce\(c, c\)` over a `wd2\[\]` column are `integer\[\]` \(PG `wd2\[\]`\); `coalesce\(wr, wr\)` is record and `array\[wr\]` record\[\] \(PG `wr` / `wr\[\]`\)\.
   - Scope: catalog\.Type carries no domain or rowtype identity, so only plain references carry SchemaColumn\.WireTypeOID \(the origins stamp\)\. Give exprType a typed composite / domain\-array result, or propagate the override through CASE / COALESCE / slices / ARRAY\.
-- [ ] **M0150-0132 — a view column over a domain column reports the base type** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  - Done 2027\-01\-02 \(stale\): at HEAD psql \\gdesc over slices, COALESCE, CASE, GREATEST, NULLIF, derived columns and scalar sublinks of a `wd2\[\]` column reports `wd2\[\]`, and COALESCE / ARRAY\[\] / sublinks of a whole\-row reference report `wr` / `wr\[\]` — identical to PG 18\.3 on 6 probe statements; fixed by owner work\. Pin: TestPort\_DomainArrayRowtypeExprWireType\.
+- [x] **M0150-0132 — a view column over a domain column reports the base type** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: `create view wv as select c from wt` over a `wd2\[\]` column: `select \* from wv` \\gdesc is `integer\[\]` \(PG `wd2\[\]`\), and pg\_typeof of a view column over a `wdom` column prints integer \(PG `wdom`\)\. Also `y\[1\]` of a `vdom\[\]` column loses the base typmod\.
   - Scope: record DeclaredTypeName on view columns at CREATE VIEW from the defining query's plain references, so columnDomainTypeOID and the origins stamp see it\.
-- [ ] **M0150-0133 — a set operation whose arms' typmods differ reports the left arm's typmod** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  - Done 2027\-01\-02 \(stale\): at HEAD view columns over wd2\[\] / wdom / vdom\[\] columns report the domain in \\gdesc, pg\_typeof and pg\_attribute, and `y\[1\]` of a vdom\[\] column is character varying\(3\) — identical to PG 18\.3 before and after a restart; fixed by owner work\. Pin: TestPort\_ViewDomainColumnType\.
+- [x] **M0150-0133 — a set operation whose arms' typmods differ reports the left arm's typmod** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: `select v5 from tm union select v7 from tm` \\gdesc is `character varying\(5\)`, and `numeric\(10,2\) union numeric\(8,1\)` is `numeric\(10,2\)`; PG gives `character varying` / `numeric` \(select\_common\_typmod\)\.
   - Scope: SetOp\.Output\(\) is the left arm's schema\. Pinning a schema disables orderedappend \(it keys on pinnedSchema == nil\) and a cast Project changes plan shapes, so the SetOp needs its own typmod\-only output schema\.
-- [ ] **M0150-0134 — pg\_attribute attoptions / attfdwoptions / attmissingval are typed text** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  - Done 2027\-01\-02 \(stale\): at HEAD differing arm typmods give no typmod \(character varying, numeric, bpchar, timestamp without time zone\) and equal ones are kept, in \\gdesc, a derived table and a view's pg\_attribute; a recursive CTE with differing terms raises 42804 — identical to PG 18\.3 on 13 statements; fixed by owner work\. Pin: TestPort\_SetOpCommonTypmod\.
+- [x] **M0150-0134 — pg\_attribute attoptions / attfdwoptions / attmissingval are typed text** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: PG types them text\[\], text\[\] and anyarray\.
   - Scope: a storage change: pgAttributeColumnsPG18 \(catalog/codec\.go\) drives the pg\_attribute heap encoding, so retyping means text\[\] / anyarray varlena in the physical tuple and a catalog\-format migration\.
-- [ ] **M0150-0135 — sort / group operator checks for composite and user\-defined types, and the CYCLE clause** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  - Done 2027\-01\-02: attoptions / attfdwoptions were already text\[\] and attmissingval already anyarray in pg\_typeof / format\_type \(owner work\); only the RowDescription still sent text for anyarray, because builtinWireTypeOID maps every any\* pseudo\-type to text\. anyarray now goes out as OID 2277 \(length \-1\) — pg\_attribute\.attmissingval and pg\_stats most\_common\_vals / histogram\_bounds / most\_common\_elems match PG 18\.3 in \\gdesc and libpq PQftype / PQfsize / PQfmod; polymorphic function results were already resolved and are unchanged\.
+    - Pin: TestWireTypeAnyarray \(postmaster\), TestPort\_AnyarrayOutput RowDescription check\. pg\_statistic itself is still unreadable: M0150\-0142\.
+- [x] **M0150-0135 — sort / group operator checks for composite and user\-defined types, and the CYCLE clause** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a41
   - Proof: rowtypes\.sql `select \* from cc order by f1` over a composite containing a type without btree ops \(PG: could not identify an ordering operator for type cantcompare\); with\.sql's CYCLE over a point column \(PG: could not identify an equality operator for type point\)\. goopg accepts both\. The caret for `SELECT DISTINCT \*` is also missing\.
   - Scope: sort\_group\_ops\.go holds a fixed list of built\-in types; derive the sets from pg\_opclass plus binary coercibility, and recurse into composite columns \(record\_ops\)\.
-- [ ] **M0150-0136 — btrim / ltrim / rtrim accept any number of arguments** \(filed 2026\-12\-23 by M0149\-0001h1a42; nearby, not worked\)
+  - Done 2027\-01\-02: optimizer/sort\_group\_ops\.go typeLacksSortGroupOp — a domain takes its base type's operators, a composite \(user type or table rowtype\) has equality / ordering only when every column has it \(cache\_record\_field\_properties; composite field ColType normalised by compositeFieldTypeName\), an array its element's\. ORDER BY / DISTINCT / GROUP BY / deduplicating set operations now refuse such keys at planning; aggregate DISTINCT arguments are checked for equality then ordering \(new, also for built\-in point / xid; DETAIL "Aggregates with DISTINCT must be able to sort their inputs\."\)\. Carets: the ORDER BY item \(sb\.Pos\(\)\), the `\*` a DISTINCT / UNION column comes from, the aggregate argument; a domain key reports the domain's name\.
+    - Evidence: 40\-statement probe identical to PG 18\.3 but for the two items filed below; regress A/B vs HEAD on 19 cases: rowtypes 177→173, no other movement\.
+    - Pin: TestPort\_SortGroupOperatorComposite\.
+    - Not done here: CYCLE / SEARCH are not implemented at all \(syntax error\) — M0150\-0165; max\(\) / min\(\) over a composite without an ordering compare without error — M0150\-0166\.
+  - Movement: regress rowtypes 177→173\.
+- [x] **M0150-0136 — btrim / ltrim / rtrim accept any number of arguments** \(filed 2026\-12\-23 by M0149\-0001h1a42; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a42
   - Proof \(at d7179d855\): `select btrim\('a', 'b', 'c'\)` and `ltrim\('xa', 'x', 'y'\)` return `a` on goopg; PG raises 42883 `function btrim\(unknown, unknown, unknown\) does not exist` \(pg\_proc has the 1\- and 2\-argument forms only\)\. `trim\('a', 'b', 'c'\)` reaches the same call\.
   - Scope: the builtin dispatch for the trim family does not check arity; reject other counts with PG's 42883 and hint\.
-- [ ] **M0150-0137 — shell and base types ignore their schema: an implicit shell lands in public, and a qualified name does not find it** \(filed 2026\-12\-30 by M0110\-0001f probe; nearby, not worked\)
+  - Done 2027\-01\-02: the arity itself was already refused at HEAD \(owner work\); what differed was the name in the 42883: goopg dropped `pg\_catalog\.` because optimizer systemCall strips it before the dispatch by name, and TRIM / SUBSTRING … \(SystemFuncName in gram\.y\) printed the bare name\. parser\.FuncCall\.CatalogWritten \(dump:"\-"\) keeps that the call was written qualified; resolveMathCall checks a CatalogWritten or SQLSyntax call as pg\_catalog's function\. 28 probe statements \(trim family, pg\_catalog\.lower / length / abs / round / now, SQL\-syntax forms\) identical to PG 18\.3; regress A/B on 25 cases unchanged\.
+    - Pin: TestPort\_BuiltinCallArgumentsError\.
+- [x] **M0150-0137 — shell and base types ignore their schema: an implicit shell lands in public, and a qualified name does not find it** \(filed 2026\-12\-30 by M0110\-0001f probe; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0110\-0001f
   - Proof \(fresh cluster at 401033607\): `CREATE SCHEMA dump\_test; CREATE FUNCTION dump\_test.int42\_in\(cstring\) RETURNS dump\_test.int42 AS 'int4in' LANGUAGE internal` makes the shell in public \(pg\_type typnamespace = public\); then `CREATE FUNCTION dump\_test.int42\_out\(dump\_test.int42\) …` fails 42704 `type dump\_test.int42 does not exist`, and `CREATE TYPE t3.int42` in another schema fails 42710 `type "int42" already exists`\. PG 18.3 makes the shell in the named schema \(TypeShellMake with the creation namespace\) and keys types by \(name, namespace\)\.
   - Effect: 002\_pg\_dump's int42 setup fails, so `CREATE TYPE dump\_test.composite AS \(f1 int, f2 dump\_test.int42\)` fails and the later COMMENT ON COLUMN reports 42P01 \(the real cause of M0110\-0001f and part of M0110\-0001g; a plain composite's COMMENT ON COLUMN works\)\.
   - Scope: executor/base\_type.go typeTaken \(ByBareTypeName\) and the implicit shell from CREATE FUNCTION's return type \(base\_type.go near the 'is not yet defined' notice\) — use the qualified name's namespace; give the base\-type registry the e2a per\-schema keys \(see M0150\-0116 for enum / composite / range\)\.
-- [ ] **M0150-0138 — the array type of a domain cannot be named: `'\_dn'::regtype` is 42704** \(filed 2026\-12\-30 by M0149\-0001h1a47; nearby, not worked\)
+  - Done 2027\-01\-02 \(stale for the reported chain\): at HEAD the implicit shell of `RETURNS dump\_test\.int42` lands in dump\_test \(base\_type\.go shellResultType uses the qualified name's creation namespace\), `dump\_test\.int42\_out\(dump\_test\.int42\)` finds it with PG's "only a shell" notice, CREATE TYPE completes it with \_int42 in dump\_test, and `dump\_test\.composite \(f1 int, f2 dump\_test\.int42\)` works — 002\_pg\_dump's int42 setup; identical to PG 18\.3, also after a restart\. Pin: TestPort\_ShellTypeSchema\.
+    - Still open, filed as M0150\-0167: `CREATE TYPE t3\.int42` while dump\_test\.int42 exists is 42710 — the composite / base\-type registry is keyed \(database, name\) \(a two\-schema pair works only through CompositeType\.SameIn when the attributes are equal\), and enums the same\. A typeTaken fix alone made the second CREATE rewrite the first schema's entry, so it was reverted\.
+    - Ledger: the NOTICE has no LINE / caret \(goopg notices carry no position\)\.
+- [x] **M0150-0138 — the array type of a domain cannot be named: `'\_dn'::regtype` is 42704** \(filed 2026\-12\-30 by M0149\-0001h1a47; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a47
   - Proof: after `CREATE DOMAIN dn AS numeric\(4,1\)`, pg\_type has `\_dn` \(typelem = dn\), and `'dn\[\]'::regtype` works, but `'\_dn'::regtype` fails `type "\_dn" does not exist`; PG's regtypein \(parseTypeString → typenameTypeId\) finds the row by its typname\.
   - Scope: the regtype input path for user types — resolve a name through the pg\_type rows \(array types of domains, enums, composites, ranges\) and not only through the type registries\.
-- [ ] **M0150-0139 — regress interval: the last 16 mismatch lines** \(filed 2026\-12\-30 by M0149\-0001h1a89; nearby, not worked\)
+  - Done 2027\-01\-02: regtypein \(executor/reg\_identifier\.go\) resolves `\_name` to the array of the user type `name` — domain, enum, composite, range or table rowtype, qualified or on search\_path, not when the element's schema is off the path — as typenameTypeId finds pg\_type's `\_name`\. 18 probe statements identical to PG 18\.3; regress A/B on 12 cases unchanged\. Pin: TestPort\_RegtypeUserArrayName\.
+    - Not covered, filed as M0150\-0168: the same spelling as a cast target or column type \(`'\{1\.5\}'::\_dn`, `create table u\(x \_dn\)`\) is still 42704\.
+- [x] **M0150-0139 — regress interval: the last 16 mismatch lines** \(filed 2026\-12\-30 by M0149\-0001h1a89; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0149\-0001h1a89
@@ -22077,13 +22133,26 @@ completion path.
   - `interval '0.1 2562047788:0:54.775808 ago'` returns a value; PG raises 22015 field value out of range; `'2562047788.1:0:54.775807'` reports 22007 invalid input syntax where PG reports 22015\.
   - `ORDER BY f1` over a btree\-indexed interval column with enable\_seqscan off is a disabled Seq Scan \+ Sort; PG uses an Index Only Scan\.
   - `EXTRACT\(TIMEZONE FROM INTERVAL '2 days'\)` adds a LINE/caret that PG's message does not have\.
-- [ ] **M0150-0140 — SQL\-standard function bodies print as written: pg\_get\_functiondef and the create\_function\_sql regress case** \(filed 2026\-12\-30 by M0149\-0015g\)
+  - Done 2027\-01\-02: four of the five groups\.
+    - Unit words compare on their first TOKMAXLEN \(10\) bytes as DecodeUnits does \(parser/interval\.go canonicalIntervalUnit: millenniums, microseconds, mseconds\)\.
+    - parseIntervalTimeToken reports DTERR\_FIELD\_OVERFLOW \(22015\) for hours:minutes:seconds that overflow int64 microseconds \(DecodeTimeForInterval int64\_multiply\_add\) and for a minute over 59 / second over 60 \(DecodeTimeCommon\); a signed one that fails is 22007 \(DTK\_TZ falls through to DTK\_NUMBER\); `D\.D:h:m:s` splits into the number \(days\) and the time as ParseDateTime does \(splitNumberBeforeTime\)\.
+    - interval\_hash / interval\_hash\_extended \(executor evalHashFunc\): hashint8 of the low 64 bits of interval\_cmp\_value\.
+    - EXTRACT / date\_part of an interval unit that is unknown or unsupported reports no error position \(interval\_part\_common\)\.
+    - Evidence: 27 probe statements identical to PG 18\.3; regress A/B vs HEAD on 13 cases: interval 16→3, hash\_func 46→43, nothing else moved\. Pin: TestPort\_IntervalInputEdges\.
+    - Not done, filed as M0150\-0169: the Index Only Scan for ORDER BY over an interval btree \(goopg's interval index key is lossy, lossyKeyType\) — the remaining 3 lines\.
+  - Movement: regress interval 16→3, hash\_func 66→43 \(46→43 this change, the rest inventory catch\-up\)\.
+- [x] **M0150-0140 — SQL\-standard function bodies print as written: pg\_get\_functiondef and the create\_function\_sql regress case** \(filed 2026\-12\-30 by M0149\-0015g\)
   Kind: impl
   Parent: none
   Origin: M0149\-0015g
   - Proof \(regress create\_function\_sql, 18/761 at d05e397db\): `pg\_get\_functiondef` of a `RETURN …` / `BEGIN ATOMIC … END` body prints the text as written \(`RETURN a = 'abcd' AND b > '2001\-01\-01'`, `RETURN a \[ 1 \] :: int`, `INSERT INTO functest1 SELECT a \+ b`\); PG deparses the stored prosqlbody tree \(`RETURN \(\(a = 'abcd'::text\) AND \(b > '01\-01\-2001'::date\)\)`, `RETURN \(\(a\)\[1\]\)::integer`, `INSERT INTO functest1 \(i\)  SELECT \(functest\_s\_16.a \+ functest\_s\_16.b\)`, a CASE as a multi\-line block with `AS "case"`\)\.
   - Also: `duplicate function body specified` carries a LINE/caret PG does not print, and the parse\-analysis error of `RETURN x > 1` over a date lacks PG's LINE 3 caret\.
   - Scope: ruleutils.c pg\_get\_functiondef → print\_function\_sqlbody \(get\_query\_def over the analyzed body, DateStyle at analysis time for the literal\); goopg must keep the analyzed body \(prosqlbody\) and deparse it with the existing ruleutils printer\.
+  - Done 2027\-01\-02: pg\_get\_functiondef deparses RETURN and SELECT\-only BEGIN ATOMIC bodies as print\_function\_sqlbody does \(executor/sqlbody\_deparse\.go deparseSQLBody over analyzeView; parameters as ruleParam — name, `function\.name` next to a FROM item, or `$n`; varprefix always on; RETURN flat\)\. Three extra carets removed \(duplicate function body, only one AS item needed, the runtime return\-type mismatch\)\. Design: 0148\-0001g\-viewdef\-deparser\.md follow\-up\.
+    - Evidence: 14 functions' pg\_get\_functiondef identical to PG 18\.3; regress A/B on 12 cases: create\_function\_sql 18→10, nothing else moved\. Pins: TestPort\_FunctiondefSQLBody \(with restart\), TestSQLBodyParamName\.
+    - pg\_get\_function\_sqlbody deliberately stays NULL: with it, pg\_dump emits the deparsed bodies, which are checked at restore while goopg records no pg\_depend from the function to its tables — the dump put the function before its table and the restore failed \(probe\)\. Filed M0150\-0170\.
+    - Left, filed: M0150\-0170 \(INSERT / UPDATE / DELETE bodies, pg\_get\_function\_sqlbody, pg\_depend\), M0150\-0171 \(carets of body errors, function\_parse\_error\_transpose\), M0150\-0172 \(inlining a SQL\-standard SRF in EXPLAIN\)\.
+  - Movement: regress create\_function\_sql 18→10\.
 - [ ] **M0150-0141 — pg\_tablespace.spcowner always reads 10, and a tablespace's owner is lost at restart** \(filed 2026\-12\-30 by M0150\-0012b\)
   Kind: impl
   Parent: none
@@ -22091,20 +22160,28 @@ completion path.
   - > **ESCALATION 2026\-12\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. The owner of a tablespace is lost at restart \(catalog data loss\).
   - create role r1; create tablespace ts owner r1 location ''; select spcowner::regrole from pg\_tablespace gives postgres \(PG: r1\): tablespaceVirtualRows \(catalog.go\) prints "10". After a restart reloadUserTablespacesFromHeap registers the tablespace with owner "" because it runs before the roles are loaded, so TablespaceOwner falls back to the bootstrap superuser: the owner's implicit CREATE, ALTER/DROP TABLESPACE by the owner and the acldefault of a later GRANT are wrong.
   - First step: keep the owner as an OID in tablespaceRow \(the heap row has spcowner\) and print it in the view.
-- [ ] **M0150-0142 — pg\_statistic cannot be read: relation "pg\_statistic" does not exist** \(filed 2026\-12\-30 by M0150\-0030\)
+- [x] **M0150-0142 — pg\_statistic cannot be read: relation "pg\_statistic" does not exist** \(filed 2026\-12\-30 by M0150\-0030\)
   Kind: impl
   Parent: none
   Origin: M0150-0030
   - As the superuser, select count\(\*\) from pg\_catalog.pg\_statistic fails with 42P01 \(PG: a row per analyzed column; SELECT is revoked from PUBLIC only\). pg\_stats works. The catalog's heap exists \(PGStatisticColumnsPG18 in executor/pg18\_user\_catalog\_rows.go\), so the relation is not registered for queries.
   - First step: find how pg\_stats reads statistics and register pg\_statistic as a heap\-backed catalog table for SELECT, with the superuser\-only ACL of PG.
-- [ ] **M0150-0143 — COPY FREEZE writes ordinary rows, and every buffer write evicts its own page** \(filed 2026\-12\-30 by M0150\-0038\)
+  - Done 2027\-01\-02: pg\_catalog\.pg\_statistic \(OID 2619\) is a virtual relation with PG's 31 columns \(catalog PGStatisticColumns\); the executor fills it from the live tuples of the database's pg\_statistic heap \(executor/pg\_statistic\_view\.go pgStatisticViewRows, decoded with the array columns as element \+ IsArray, NULL slots as VirtualNull\); SELECT stays revoked from PUBLIC\. Probe: row shape, \\gdesc types, permission identical to PG 18\.3; regress A/B on 10 cases: create\_index 261→253, stats\_import 114→104, nothing else moved\. Pin: TestPort\_PgStatisticRead \(with restart\)\.
+    - The rows ANALYZE writes still differ from PG's, filed as M0150\-0173; pg\_statistic\_ext\_data is not a relation either, filed as M0150\-0174\.
+  - Movement: regress create\_index 261→253, stats\_import 114→104\.
+- [x] **M0150-0143 — COPY FREEZE writes ordinary rows, and every buffer write evicts its own page** \(filed 2026\-12\-30 by M0150\-0038\)
   Kind: impl
   Parent: none
   Origin: M0150-0038
   - COPY ... \(FREEZE\) is accepted where PG accepts it, but the rows get a normal xmin and the pages are not marked all\-visible \(PG: TABLE\_INSERT\_FROZEN, heap\_multi\_insert sets HEAP\_XMIN\_FROZEN and PD\_ALL\_VISIBLE \+ the VM bits\). First step: pass a frozen flag from CopyFromExecutor to the heap insert, as heap\_multi\_insert does.
   - The prior\-transaction\-activity check is missing: PG raises 55000 cannot perform COPY FREEZE because of prior transaction activity when another snapshot is registered or a portal is open \(ThereAreNoPriorRegisteredSnapshots, ThereAreNoReadyPortals\).
   - Every background write throws its own page out of the buffer pool: Pool.flushSlot calls Manager.WriteBlock, whose OnBlockWritten \(initdb/open.go\) calls InvalidateBlock, which is meant for WAL replay. Costs cache hits only. First step: a write that comes from the pool itself must not invalidate the slot \(the checkpoint path, WriteBlockAIO, already skips it\).
-- [ ] **M0150-0144 — btree still refused for bit, varbit, tsvector, tsquery, oidvector; an oidvector literal does not insert; long keys and INCLUDE** \(filed 2026\-12\-30 by M0150\-0043\)
+  - Done 2027\-01\-02: all three parts\.
+    - TABLE\_INSERT\_FROZEN: COPY FREEZE sets Context\.insertFrozen around its own heap writes \(copy\_buffers\.go frozenWrites\); prepareHeapTuple then stamps HEAP\_XMIN\_FROZEN; putHeapTuples makes a page that was empty PD\_ALL\_VISIBLE and sets the VM all\-visible \+ all\-frozen bits, and frozen rows never clear a page's bits; EncodeHeapMultiInsertPG marks an all\-frozen init batch XLH\_INSERT\_ALL\_FROZEN\_SET \(and never ALL\_VISIBLE\_CLEARED for frozen rows\)\.
+    - An open cursor refuses the FREEZE: 25000 "cannot perform COPY FREEZE because of prior transaction activity" \(ThereAreNoReadyPortals; PG does not count a REPEATABLE READ snapshot, probed\)\.
+    - The pool's own page writes go through Manager\.WriteBlockFromPool, which does not fire OnBlockWritten, so a background write no longer evicts the page it cleaned\.
+    - Evidence: probes identical to PG 18\.3 \(Index Only Scan Heap Fetches: 0 right after COPY FREEZE; the cursor / REPEATABLE READ / truncate cases\); rollback after TRUNCATE keeps the old row; restart and SIGKILL crash keep the rows and the VM bits; a real PG 18\.3 standby replays the stream\. Pins: TestPort\_CopyFreeze, TestBackgroundWriteKeepsPage \(fails without the fix\)\.
+- [x] **M0150-0144 — btree still refused for bit, varbit, tsvector, tsquery, oidvector; an oidvector literal does not insert; long keys and INCLUDE** \(filed 2026\-12\-30 by M0150\-0043\)
   Kind: impl
   Parent: none
   Origin: M0150-0043
@@ -22112,7 +22189,11 @@ completion path.
   - insert into ov values \('1 2 3'\) into an oidvector column fails with: expected bytes for oidvector, got kind 3 \(PG stores it\).
   - A 3000\-byte value in a btree with text\_pattern\_ops is refused \(index row size 3016 exceeds btree version 4 maximum 2704\); PG compresses the index tuple \(index\_form\_tuple, toast\_compress\_datum\) and stores it.
   - An index with INCLUDE \(b\) is not used for an Index Only Scan of a, b \(PG: Index Only Scan\), so the INCLUDE columns are probably not stored in the index.
-- [ ] **M0150-0145 — two must\-pass regress cases fail at HEAD: pg\_lsn and tid** \(filed 2026\-12\-30 by M0150\-0043\)
+  - Done 2027\-01\-02: bit, varbit, oidvector \(and int2vector\) keys and the vector values; tsvector / tsquery, long keys and INCLUDE split off as M0150\-0175, \-0176, \-0177\.
+    - An oidvector / int2vector value of a user column is stored from its text \(encodeValuePGCtx\) and read back as the text "1 2 3" \(decodePhysicalPGValueLowered, vectorBodyText\); before, the decode fell to the default arm and gave the raw array body \(psql showed \\x01\), also for CREATE TABLE AS from pg\_index\. The one catalog reader that needed the raw body \(pg\_statistic\_ext stxkeys on reload\) now uses int2VectorDatumAttnums, which takes both forms\.
+    - btree keys in btree\_fixed\_keys\.go: bit / varbit = the varchar key of the '0'/'1' digits \(the same order as bitcmp\); oidvector = count then elements \(btoidvectorcmp, the layout of key\_image\.go oidVectorKey\); int2vector = element by element, a prefix less \(array\_ops, which PG uses for int2vector\)\. All decode back for index\-only scans\.
+    - Evidence: probes identical to PG 18\.3 \(order, equality and range searches, index scans, restart\); regress A/B vs HEAD: alter\_table 242 \-> 234, foreign\_key 513 \-> 512, 18 other cases unchanged\. Pin: TestPort\_BtreeVectorBitKeys \(fails at HEAD\)\.
+- [x] **M0150-0145 — two must\-pass regress cases fail at HEAD: pg\_lsn and tid** \(filed 2026\-12\-30 by M0150\-0043\)
   Kind: impl
   Parent: none
   Origin: M0150-0043
@@ -22120,19 +22201,33 @@ completion path.
   - pg\_lsn: EXPLAIN prints Sort Key and Group Key without the ::pg\_lsn cast of the grouped expression \(3 lines\).
   - tid: SELECT currtid2\('tid\_matview'::text, '\(0,1\)'::tid\) and its siblings print a LINE 1 / caret position under the error that PG does not print.
   - First step: scripts/pg\-regress\-runner.sh \-v pg\_lsn tid, then find the commit with git log on the EXPLAIN expression deparser and on the currtid2 error.
-- [ ] **M0150-0146 — ctid is NULL in the catalogs goopg serves as virtual relations** \(filed 2026\-12\-30 by M0150\-0064\)
+  - Done 2027\-01\-02: both pass again\.
+    - pg\_lsn: explicitCastText gave up on a target type castTypeName has no arm for \(pg\_lsn\), and the CastExpr arm then printed the bare operand\. New explicitExprCastText prints `\(expr\)::type` with format\_type's name for an explicit cast of a non\-constant \(not for a cast to the operand's own type\); probes of uuid, inet, jsonb, interval, bytea, oid, name, xml and int4\[\] casts are identical to PG 18\.3\.
+    - tid: the currtid2 runtime errors \(relation kind checks, TID validity\) carried the call's position; PG raises them at execution without one\. The 42883 wrong\-argument\-count error keeps its position\.
+    - Movement: regress A/B vs HEAD over 58 cases: pg\_lsn 3 \-> 0 \(PASS\), tid FAIL \-> PASS, groupingsets 177 \-> 174, the rest unchanged; inventory groupingsets 454 \-> 186\.
+- [x] **M0150-0146 — ctid is NULL in the catalogs goopg serves as virtual relations** \(filed 2026\-12\-30 by M0150\-0064\)
   Kind: impl
   Parent: none
   Origin: M0150-0064
   - select count\(\*\) filter \(where ctid is null\) from pg\_class is 420 of 420; the same for pg\_namespace, pg\_proc, pg\_index, pg\_database and pg\_authid. PG returns each row's TID; pg\_attribute and pg\_type, read from the heap, already have it.
   - First step: the virtual rows have heap twins \(pg\_class heap\-append, catalog\-DDL durability\); give each virtual row the TID of its heap tuple, or serve these catalogs from the heap as pg\_attribute is.
-- [ ] **M0150-0147 — immutable operators over constants are not folded: EXPLAIN shows the expression, a constant filter stays** \(filed 2026\-12\-30 by M0150\-0070\)
+  - Done 2027\-01\-02: every virtual catalog with a heap twin answers ctid with its heap tuple's TID\.
+    - The probe found it wider than filed: pg\_operator, pg\_depend, pg\_description, pg\_cast, pg\_opclass, pg\_am and the rest were NULL too\.
+    - The planner marks a virtual catalog scan whose ctid the statement reads \(Values\.CTID via rtableScope\.ctidWants\) and, in a join, appends the ctid column with addCtid as for a heap scan\. The executor \(virtual\_catalog\_ctid\.go\) scans the catalog heap once \(global/ for PG's shared catalogs\), keys each live tuple by its leading oid / int4 columns and gives each virtual row the position of the first unused tuple with its key\. goopg's catalog writes leave t\_ctid unset, so the position is the scan's\.
+    - pg\_aggregate \(first column regproc\) has no key and keeps NULL ctid; the TIDs are goopg's heap positions, which differ from a PG initdb's \(ledger row\)\.
+    - Evidence: probes; regress A/B vs HEAD over 27 ctid/catalog cases unchanged; pin TestPort\_VirtualCatalogCtid \(joins, sublink, second database, DDL row version, restart\)\.
+- [x] **M0150-0147 — immutable operators over constants are not folded: EXPLAIN shows the expression, a constant filter stays** \(filed 2026\-12\-30 by M0150\-0070\)
   Kind: impl
   Parent: none
   Origin: M0150-0070
   - Over a VALUES row, explain \(verbose, costs off\) select ts \+ interval '1 s' prints \('2020\-01\-01 00:00:00'::timestamp without time zone \+ '00:00:01'::interval\); PG 18.3 prints '2020\-01\-01 00:00:01'::timestamp without time zone \(eval\_const\_expressions folds timestamp\_pl\_interval, date \+ int4, date \+ interval\). A WHERE ts \> timestamp '2019\-01\-01' \- interval '1 week' over the same row leaves One\-Time Filter: \(ts \> '2018\-12\-25 00:00:00'::timestamp\) that PG folds away.
   - First step: in the optimizer's constant folding, evaluate a BinaryOp whose operands are constants and whose operator is immutable \(provolatile = i\) as evaluate\_expr does; the datetime operators that depend on the session TimeZone \(timestamptz arithmetic\) are stable and stay.
-- [ ] **M0150-0148 — pg\_views residuals: system\-view definitions, information\_schema domains, pg\_relation\_is\_updatable** \(filed 2026\-12\-30 by M0150\-0075\)
+  - Done 2027\-01\-02: the operators over constants already folded; what was missing is pull\_up\_simple\_values\.
+    - goopg kept the one\-row VALUES leaf and only showed its row in EXPLAIN \(targetlist\.go EntryOf\), so `ts \+ interval '1 s'` over its column was never a constant expression\. foldPlan now substitutes the row's literal cells for the columns in a Project or Filter directly over a one\-row, non\-virtual VALUES before folding \(values\_pullup\_fold\.go\), as prepjointree\.c pull\_up\_simple\_values does before eval\_const\_expressions\.
+    - Now identical to PG 18\.3: `Output: '2020\-01\-01 00:00:01'::timestamp`, the constant qual gone, `One\-Time Filter: false`, `Output: 2, 'yx'::text, true`\.
+    - Not covered, filed: a cast cell such as `1::numeric` \(M0150\-0181\), a one\-row VALUES in a join \(M0150\-0182\), the Filter column name over a multi\-row VALUES \(M0150\-0183\)\.
+    - Movement: regress A/B vs HEAD over 78 cases unchanged; pin TestPort\_SingleRowValuesFolded \(fails at HEAD\)\.
+- [x] **M0150-0148 — pg\_views residuals: system\-view definitions, information\_schema domains, pg\_relation\_is\_updatable** \(filed 2026\-12\-30 by M0150\-0075\)
   Kind: impl
   Parent: none
   Origin: M0150-0075
@@ -22142,19 +22237,32 @@ completion path.
   - pg\_relation\_is\_updatable\(regclass, bool\) and pg\_column\_is\_updatable raise 42883; optimizer\.RelationIsUpdatable already computes the first with include\_triggers false \(the true case needs the INSTEAD OF trigger events too\)\.
   - A foreign table counts as supporting every event; postgres\_fdw's updatable server / table option is not consulted \(postgresIsForeignRelUpdatable\)\.
   - First step: register pg\_relation\_is\_updatable over RelationIsUpdatable \(add the trigger events for include\_triggers true\); then carry the system\-view definitions as generated text from a PG 18.3 initdb \(like the pg\_proc rows\)\.
-- [ ] **M0150-0149 — pg\-regress\-runner ignores alternative expected outputs \(\_N\.out\)** \(filed 2026\-12\-30 by M0150\-0075\)
+  - Done 2027\-01\-02: pg\_relation\_is\_updatable and pg\_column\_is\_updatable; the other parts split off as M0150\-0184 \.\. \-0187\.
+    - optimizer\.RelationIsUpdatableTriggers adds include\_triggers: INSTEAD OF row triggers count after the rules, at every view level, as rewriteHandler\.c relation\_is\_updatable does\. executor/relation\_updatable\_fn\.go implements both functions \(strict; an unknown OID is 0 / false; a system column is false; pg\_column\_is\_updatable requires UPDATE and DELETE\)\.
+    - The initdb relations goopg serves without a stored query answer from PG's seeded pg\_class row \(catalog\.SeedRelation\): a table every event, a view PG 18\.3's own answer \(pg\_settings 4, enabled\_roles 16, pg\_group and pg\_stat\_database\_conflicts 28 with columns 1 and 2\), every other initdb view 0 \(ledger row\)\.
+    - Evidence: both functions over every pg\_catalog / information\_schema relation and column are identical to a PG 18\.3 initdb \(337 relations, 2324 columns\)\.
+    - Movement: regress A/B vs HEAD: updatable\_views 566 \-> 558, 16 other cases unchanged; inventory updatable\_views 566 \-> 558; pin TestPort\_RelationIsUpdatable\.
+- [x] **M0150-0149 — pg\-regress\-runner ignores alternative expected outputs \(\_N\.out\)** \(filed 2026\-12\-30 by M0150\-0075\)
   Kind: impl
   Parent: none
   Origin: M0150-0075
   - collate\.windows\.win1252 is `pass` in the inventory but scripts/pg\-regress\-runner\.sh measures 909/922 at HEAD: the runner diffs only against expected/collate\.windows\.win1252\.out, while goopg's output matches the skip variant collate\.windows\.win1252\_1\.out \(pg\_regress picks the closest of the \_N alternatives\)\.
   - First step: in the runner, diff against every expected/<case>\{,\_N\}\.out and keep the smallest mismatch, as pg\_regress results\_differ does\.
-- [ ] **M0150-0150 — COPY … FROM / TO PROGRAM is refused** \(filed 2026\-12\-31 by M0150\-0082; valid statement rejected\)
+  - Done 2027\-01\-02: both comparators take the alternatives, as pg\_regress results\_differ does\.
+    - scripts/pg\-regress\-runner\.sh compares with <case>\.out and <case>\_0\.out \.\. \_9\.out: an exact match passes, otherwise the alternative with the fewest diff lines is reported \(the PASS / FAIL line names it\)\. The Go sibling internal/testport/framework/regress\.go closestAlternative does the same for TestPort\_RegressSuite\.
+    - Movement: collate\.windows\.win1252 909/922 \-> 0/13 \(its inventory row was already pass\); collate\.icu\.utf8 2474 \-> 0, collate\.linux\.utf8 1056 \-> 0, prepared\_xacts 48 \-> 0 flipped to pass / pass\_required yes \(skip variants: no ICU, no libc locales; max\_prepared\_transactions 0, PG's default\); xml 1028/1674 \-> 690/1444 and xmlmap 1209/1260 \-> 56/107 against the no\-libxml variants\. 17 other cases with alternatives unchanged\. Pin TestClosestAlternative; TestPort\_RegressSuite/prepared\_xacts passes\.
+- [x] **M0150-0150 — COPY … FROM / TO PROGRAM is refused** \(filed 2026\-12\-31 by M0150\-0082; valid statement rejected\)
   Kind: impl
   Parent: none
   Origin: M0150-0082
   - `COPY p FROM PROGRAM 'printf ...'` raises `COPY to/from PROGRAM is not supported` on goopg; PG 18\.3 runs the command through the shell \(copy\.c / copyfromparse\.c OpenPipeStream, popen\) for a superuser or a member of pg\_execute\_server\_program, reads its stdout for FROM and writes its stdin for TO, and reports a failing command's exit status \(ClosePipeToProgram: `program "…" failed`, DETAIL from wait\_result\_to\_str\)\.
   - First step: in the COPY executor, open the program with os/exec through /bin/sh \-c, stream it as the file source / sink, and check the privilege and exit status as PG does\.
-- [ ] **M0150-0151 — IS JSON residuals: "char" operand, \\u0000 keys under WITH UNIQUE KEYS, quoted internal name** \(filed 2026\-12\-31 by M0150\-0085\)
+  - Done 2027\-01\-02: COPY FROM / TO PROGRAM run as in PG 18\.3\.
+    - executor/copy\_program\.go starts `/bin/sh \-c` in the data directory \(the COPY context now carries DataDir\), stderr to the server log; RunCopyFromFile / RunCopyToFile stream its stdout / stdin \(text, csv, binary\)\. finish is ClosePipeFromProgram / ClosePipeToProgram: 38000 `program "…" failed` with wait\_result\_to\_str's detail \(exit code, 126 / 127 texts, signal N: Name\); COPY FROM stopped at `\\\.` accepts SIGPIPE \(wait\_result\_is\_signal, also the shell's 128\+13\); a failed write is `could not write to COPY program`\.
+    - The server now catches SIGPIPE instead of ignoring it \(goopgmain\): a broken\-pipe write still fails with EPIPE \(verified with a standalone Go probe\), but the program gets SIGPIPE's default action, as OpenPipeStream gives it\.
+    - Evidence: probe script identical to PG 18\.3 \(rows, csv, binary round trip, exit 3 / 127 / TERM, yes after `\\\.`, privileges, rollback, the written file's md5, cwd\); regress A/B copy, copy2, copyselect, copydml, copyencoding unchanged; pin TestPort\_CopyProgram\.
+    - Found: a one\-field row reports `missing data for column "b"` before the bad integer of column a \(M0150\-0188\); archive/restore commands now also get a default SIGPIPE \(ledger row\)\.
+- [x] **M0150-0151 — IS JSON residuals: "char" operand, \\u0000 keys under WITH UNIQUE KEYS, quoted internal name** \(filed 2026\-12\-31 by M0150\-0085\)
   Kind: impl
   Parent: none
   Origin: M0150-0085
@@ -22162,12 +22270,20 @@ completion path.
   - `'\{"\\u0000":1\}' IS JSON WITH UNIQUE KEYS`: PG's de\-escaping of the key fails and json\_validate returns false; jsonKeysUnique compares the decoded key\.
   - `"is json"\('x', ''\)` gives `function is json\(unknown, unknown\) does not exist`; PG quotes a name that needs it \(func\_signature\_string\)\.
   - First step: tell "char" from bpchar in jsonIsPredicateArg by OID; reject a key escape that json de\-escaping refuses in jsonKeysUnique\.
-- [ ] **M0150-0152 — COMMENT ON DOMAIN and COMMENT ON CONSTRAINT … ON DOMAIN ignore the schema of a qualified domain name** \(filed 2026\-12\-30 by M0110\-0001e3\) Renumbered from M0150\-0136 on merge with master \(ID taken there by the btrim arity task\)\.
+  - Done 2027\-01\-02: all three\.
+    - jsonIsPredicateArg refuses the internal "char" \(goopg's name "char" without a typmod; bare CHAR always has its length\), and the message names the operand's own type as format\_type\_be does: `"char"\[\]`, `character\[\]`, `integer\[\]`, a domain by its \(qualified when needed\) name, also for a column over a domain\.
+    - IS JSON … WITH UNIQUE KEYS is false when any string has a \\u0000 or an unpaired surrogate escape \(jsonEscapesDecodable\): json\_validate de\-escapes every string, keys and values, once it checks keys\.
+    - The quoted internal name \(`"is json"\('x', ''\)`\) was already identical to PG 18\.3\.
+    - Evidence: probes identical to PG 18\.3; regress A/B over 13 JSON / domain / char cases unchanged; pin TestPort\_IsJSONResiduals\.
+- [x] **M0150-0152 — COMMENT ON DOMAIN and COMMENT ON CONSTRAINT … ON DOMAIN ignore the schema of a qualified domain name** \(filed 2026\-12\-30 by M0110\-0001e3\) Renumbered from M0150\-0136 on merge with master \(ID taken there by the btrim arity task\)\.
   Kind: impl
   Parent: none
   Origin: M0110\-0001e3
   - Proof: `CREATE SCHEMA dump\_test; CREATE DOMAIN dump\_test\.us\_postal\_code AS text CONSTRAINT nn NOT NULL; CREATE DOMAIN public\.us\_postal\_code AS text CHECK \(VALUE <> ''\); COMMENT ON CONSTRAINT nn ON DOMAIN dump\_test\.us\_postal\_code IS 'x'` fails 42704 constraint "nn" for domain us\_postal\_code does not exist — the lookup found public\.us\_postal\_code; without the public twin it succeeds\. PG resolves the qualified name in its schema \(get\_object\_address\_type → LookupTypeNameOid\)\. COMMENT ON DOMAIN dump\_test\.us\_postal\_code would comment the public one the same way\.
   - Scope: operators\_ddl\.go COMMENT arms `domain` and the domain\-constraint arm call `im\.LookupDomain\(typeLookupName\(s\.ObjName\)\)`; typeLookupName keeps the schema only for built\-in type names, so a user schema is dropped and domainEntryLocked's bare\-name rule \(public first\) picks the wrong domain\. Use qualifiedTypeName \(as typeToDrop does\) and audit the other typeLookupName → Lookup\* callers \(LookupCompositeType in COMMENT ON COLUMN and base\_type\.go\) for the same loss\.
+  - Done 2027\-01\-02: the COMMENT arms `domain` and `domain constraint` look the domain up with qualifiedTypeName, and the missing\-constraint message names it as format\_type\_be does \(formatTypeName: `dump\_test\.us\_postal\_code` when its schema is off the search path\)\.
+    - Audit: ALTER DOMAIN ADD / DROP / RENAME CONSTRAINT on the qualified domain were already right\. The composite callers \(COMMENT ON COLUMN / TYPE of `dump\_test\.ct` beside `public\.ct`\) fail because the second CREATE TYPE replaces the first in the registry — that is M0150\-0167, evidence added there; a lone `dump\_test\.ct` works\.
+    - Evidence: probes identical to PG 18\.3; regress A/B over 10 domain / comment cases unchanged; pin TestPort\_CommentOnQualifiedDomain \(fails at HEAD\)\.
 - [x] **M0150-0153 — json / jsonb input of a 14000\-deep array or object fails with "invalid input syntax for type json"** \(filed 2027\-01\-01 by M\-NIGHTLY AI\-20270101\-050132\-003; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22180,26 +22296,36 @@ completion path.
     - 14000\-deep: jsonb::text lengths 28000 / 98001 as PG; TestPort\_TypeScripts passes \(json\_depth included\); TestJSONTokensMatchDecoder compares the token streams with the Decoder's on 41 valid and invalid inputs\.
   - Movement: regress json / jsonb / jsonb\_jsonpath / jsonpath / sqljson\* unchanged; json\_encoding 59→33 is inventory catch\-up \(33 on a HEAD build too\)\.
 
-- [ ] **M0150-0154 — identifiers longer than 63 bytes are kept whole; PG truncates them to NAMEDATALEN\-1 with a NOTICE** \(filed 2027\-01\-01 by M0150\-0091; nearby, not worked\)
+- [x] **M0150-0154 — identifiers longer than 63 bytes are kept whole; PG truncates them to NAMEDATALEN\-1 with a NOTICE** \(filed 2027\-01\-01 by M0150\-0091; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0091
   - `CREATE TABLE <70 b's> \(a int\)` stores a 70\-byte relname; `CREATE DATABASE <64 A's>` a 64\-byte datname\. PG's scanner calls truncate\_identifier \(scansup\.c\) on every identifier: clipped to 63 bytes at a character boundary \(pg\_mbcliplen\) with `NOTICE:  identifier "…" will be truncated to "…"` \(42622\)\. Only the ::name cast truncates in goopg\.
   - Resume: internal/parser/lexer\.go identifier and quoted\-identifier tokens \(downcaseIdentifier callers\) plus the postmaster's string\-parsed database names \(extractFirstIdentifierSpan\); the NOTICE needs the lexer to carry warnings to the session\.
+  - Done 2027\-01\-02: truncate\_identifier in the lexer, the NOTICE at the session\.
+    - lexer\.truncateIdent clips every unquoted, quoted and U& identifier of 64\+ bytes to 63 at a UTF\-8 boundary; both parsers read those tokens, so every path \(including CREATE DATABASE\) stores the clipped name\.
+    - The 42622 NOTICE is sent once per query string at the simple Query and the Parse message \(postmaster writeIdentTruncationNotices over parser\.IdentifierTruncationNotices\), as the scanner reads it once; a pre\-check skips the second lex unless a 64\-byte identifier run or quoted part exists\. client\_min\_messages filters it\.
+    - Evidence: probes identical to PG 18\.3 \(tables, columns, aliases, multibyte clip, CREATE / DROP DATABASE, \\bind, \\parse, client\_min\_messages\); regress A/B over 24 cases: create\_view 345 \-> 335, the rest unchanged; inventory create\_view 345 \-> 335; pin TestIdentifierTruncation\.
 
-- [ ] **M0150-0155 — the syntax error caret of a statement with leading blanks points at column 1, not at the token** \(filed 2027\-01\-01 by M0150\-0097; nearby, not worked\)
+- [x] **M0150-0155 — the syntax error caret of a statement with leading blanks points at column 1, not at the token** \(filed 2027\-01\-01 by M0150\-0097; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0097
   - `psql -c '  blah;'` prints `LINE 1:   blah;` with the caret under column 1; PG's cursor position is the token's offset in the query string \(scanner\_errposition\), so the caret sits under `b`\. `fee fi fo fum` \(no leading blanks\) is right\.
   - Resume: internal/parser/dispatch\.go / adapter\.go — the fragment offset of a trimmed statement is probably dropped from SyntaxError\.Pos; check the ErrorResponse Position for a leading\-blank statement against PG\.
+  - Done 2027\-01\-02: not the parser — handleQuery parses the TrimSpace'd text, so every position was relative to it while FrameWriter\.Statement \(the character conversion\) is the raw query\. writeQueryError now adds the leading\-blank length before converting; syntax and parse\-analysis errors, multi\-statement batches, COPY and a three\-line query \(LINE 3\) all match PG 18\.3; the extended protocol was already right\.
+    - Movement: regress A/B over 44 cases unchanged \(psql strips a statement's leading blanks from a script\); pin TestPort\_LeadingBlankErrorCaret \(fails at HEAD\)\.
 
-- [ ] **M0150-0156 — pg\_indexes\.tablespace is empty for an index in a tablespace** \(filed 2027\-01\-02 by M0150\-0101; nearby, not worked\)
+- [x] **M0150-0156 — pg\_indexes\.tablespace is empty for an index in a tablespace** \(filed 2027\-01\-02 by M0150\-0101; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0101
   - `CREATE INDEX i ON t \(a\) TABLESPACE ts` \(and a constraint index with USING INDEX TABLESPACE\): pg\_class\.reltablespace names ts, but `SELECT tablespace FROM pg\_indexes` is empty; PG's view \(system\_views\.sql\) joins pg\_tablespace on i\.reltablespace and shows ts\.
   - Resume: the pg\_indexes view builder's tablespace column — read the index's Tablespace \(reltablespace\) and name it through pg\_tablespace\.
+  - Done 2027\-01\-02: pg\_indexes\.tablespace and the same column of pg\_tables name the relation's reltablespace \(tablespaceNameLocked; NULL for 0, as the views' LEFT JOIN gives\)\.
+    - pg\_tables also lacked tablespace, hasindexes, hasrules, hastriggers and rowsecurity \(42703\) and listed views, sequences and materialized views; it now has PG's columns and keeps relkind r / p only\.
+    - Filed M0150\-0189: pg\_tables omits the system catalogs \(4 vs PG's 64 pg\_catalog rows\) and its columns are text, not name\.
+    - Movement: regress A/B vs HEAD psql 174 \-> 169, 14 other cases unchanged; inventory psql 231 \-> 166; pin TestPort\_ViewsTablespace \(expected strings checked on PG 18\.3\)\.
 
 - [ ] **M0150-0157 — OWNER DECISION: provide ICU collations, or stay a \-\-without\-icu build** \(filed 2027\-01\-02 by M0150\-0105; awaits owner, not selectable\)
   Kind: decision
@@ -22207,36 +22333,52 @@ completion path.
   Origin: M0150\-0105
   - goopg behaves as a PG build configured \-\-without\-icu \(initdb: error: ICU is not supported in this build; CREATE COLLATION … provider icu refused\)\. The PG 18\.3 oracle is built with ICU, so initdb/t/001 under prove with with\_icu=yes gives 48/57 and regress collate\.icu\.utf8 cannot pass\.
   - Options: \(a\) stay no\-ICU and run the TAP / regress ports with with\_icu=no \(the current state\); \(b\) implement the ICU provider \(pg\_locale\_icu\.c: collation, ctype, icu\_validation\_level, ICU rules\) — a Go ICU binding or a pure\-Go collator, a large dependency decision\.
-- [ ] **M0150-0158 — REINDEX \(VERBOSE\) prints no INFO lines** \(filed 2027\-01\-02 by M0150\-0107; nearby, not worked\)
+- [x] **M0150-0158 — REINDEX \(VERBOSE\) prints no INFO lines** \(filed 2027\-01\-02 by M0150\-0107; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0107
   - Proof: on goopg `REINDEX \(VERBOSE\) TABLE vt`, `REINDEX \(VERBOSE\) DATABASE` and `REINDEX \(VERBOSE\) SYSTEM` print only the REINDEX tag; PG prints `INFO:  index "vt\_pkey" was reindexed` with `DETAIL:  CPU: user: … s, system: … s, elapsed: … s` per index, and `INFO:  table "…" was reindexed` per table for the multi\-table forms \(probe 2027\-01\-02\)\.
   - Scope: index\.c reindex\_index \(REINDEXOPT\_VERBOSE ereport INFO with pg\_rusage\_show\) and indexcmds\.c ReindexMultipleInternal \(table INFO\); the reindexOpts\.verbose flag already reaches ReindexStmt\.Verbose\.
+  - Done 2027\-01\-02 for the user relations \(reindex\_verbose\.go\)\.
+    - INDEX / TABLE / SCHEMA / DATABASE / partitioned: `index "name" was reindexed` with pg\_rusage\_show's CPU line per index — TOAST index first \(it is now rebuilt before the indexes, as reindex\_relation does\), then by OID — and `table "schema\.name" was reindexed` after each table of the multi\-table forms when it had an index\.
+    - CONCURRENTLY: ReindexRelationConcurrently's report at the end, qualified names, TOAST index last, rusage on the table line / the index line with a final period\.
+    - A reindexOp that a table rewrite or CLUSTER drives has no statement and stays silent \(a first draft panicked there; regress cluster caught it\)\.
+    - Left \(M0150\-0190\): REINDEX \(VERBOSE\) SYSTEM reports nothing, and DATABASE omits the four information\_schema sql\_\* tables goopg computes\.
+    - Movement: regress A/B vs HEAD create\_index 253 \-> 252, 12 other index / cluster / vacuum cases unchanged; inventory create\_index 253 \-> 252; pin TestPort\_ReindexVerbose \(PG 18\.3's lines, CPU figures masked\)\.
 - [ ] **M0150-0159 — CREATE DATABASE … TEMPLATE t does not copy t's privileges on public** \(filed 2027\-01\-02 by M0150\-0108; privilege — record only \(owner rule\); nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0108
   - Proof: in d8 `GRANT CREATE ON SCHEMA public TO r5`; `CREATE DATABASE d8c TEMPLATE d8`: d8's nspacl has `r5=C/pg\_database\_owner`, d8c's does not \(probe 2027\-01\-02\)\. PG copies the template's pg\_namespace row, nspacl included\.
   - Scope: CopyBootstrapSchemaChanges / copyInitdbACLs: copy the ACL of the bootstrap schemas \(ObjectACLKey\(src, 2200\)\) and write it into the new database's row\.
-- [ ] **M0150-0160 — CREATE FUNCTION … LANGUAGE sql does not check the final statement against the declared return type** \(filed 2027\-01\-02 by M0150\-0115; nearby, not worked\)
+- [x] **M0150-0160 — CREATE FUNCTION … LANGUAGE sql does not check the final statement against the declared return type** \(filed 2027\-01\-02 by M0150\-0115; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0115
   - Proof: with check\_function\_bodies on, `CREATE FUNCTION b2\(\) RETURNS int LANGUAGE sql AS 'select ''x''::text'` and `CREATE TABLE tt\(a int\); CREATE FUNCTION b5\(\) RETURNS tt LANGUAGE sql AS 'select 1, 1'` succeed on goopg; PG 18\.3 raises `return type mismatch in function declared to return integer` \(DETAIL `Actual return type is text\.`\) and `… declared to return tt` \(DETAIL `Final statement returns too many columns\.`\), CONTEXT `SQL function "b2"`\. An unknown column, two columns for a scalar result and a syntax error are already refused \(probe 2027\-01\-02\)\.
   - Scope: functions\.c check\_sql\_fn\_retval \(via sql\_function\_parse\_hook / fmgr\_sql\_validator\): coerce the final target list to the result type \(assignment coercion\), count composite columns, with its DETAIL messages\.
-- [ ] **M0150-0161 — a domain cast whose value is not used is not evaluated: \(x::d\) IS NULL and pg\_typeof\(x::d\) skip the domain's CHECK** \(filed 2027\-01\-02 by M0150\-0116; nearby, not worked\)
+  - Done 2027\-01\-02: sql\_fn\_retval\.go checkSQLFunctionResult, run as the SQL validator after ProcedureCreate's own checks \(so a replaced function's changed result type is still reported first\), quoted and BEGIN ATOMIC bodies\.
+    - The final SELECT / DML RETURNING is planned with the input parameters' types; unknown columns count as text \(`select null`, `select 'x'`\); each column must be assignable \(CanCoerceType, COERCION\_ASSIGNMENT\) to the scalar result, the composite's columns, or the OUT / TABLE columns, with check\_sql\_stmt\_retval's four DETAIL texts; one record column or one column assignable to the composite is accepted; a single OUT / TABLE column is the result type; an anonymous record, polymorphic signatures and bodies that do not plan are left alone\.
+    - Three executor unit fixtures declared `RETURNS "char"` / arrays with `SELECT 1`, which PG 18\.3 refuses too; they return typed NULLs now\.
+    - Left \(M0150\-0191\): an argument referenced by name \(`select x`\) is not resolved here, so such bodies are not checked\.
+    - Evidence: 41 probe functions identical to PG 18\.3 \(errors and accepted ones, pg\_proc afterwards\); regress A/B over 31 cases unchanged \(a first draft raised rangefuncs 160 \-> 162: record columns and the replace order, both fixed\); pin TestPort\_SQLFunctionResultCheck\.
+- [x] **M0150-0161 — a domain cast whose value is not used is not evaluated: \(x::d\) IS NULL and pg\_typeof\(x::d\) skip the domain's CHECK** \(filed 2027\-01\-02 by M0150\-0116; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0116
   - Proof: `CREATE DOMAIN d AS int CHECK \(VALUE > 0\); SELECT \(\(\-1\)::d\) IS NULL; SELECT pg\_typeof\(\(\-1\)::d\);` give `f` and `d` on goopg; PG 18\.3 raises `value for domain d violates check constraint "d\_check"` for both \(probe 2027\-01\-02\)\. `SELECT \(\-1\)::d` and `coalesce\(\(\-1\)::d, 0\)` do raise\.
   - Scope: the IS NULL fold over a non\-null constant and pg\_typeof's type\-only shortcut drop the CoerceToDomain; PG's eval\_const\_expressions never folds a CoerceToDomain with constraints \(clauses\.c\) and pg\_typeof evaluates its argument\.
-- [ ] **M0150-0162 — CREATE FUNCTION accepts a polymorphic result type that no argument determines** \(filed 2027\-01\-02 by M0150\-0119; nearby, not worked\)
+  - Done 2027\-01\-02: hasDomainCoercion \(foldconst\.go\) stops constantNullness and the IS NULL constant\-form fold over an expression with a domain cast, so IS \[NOT\] NULL and the boolean tests evaluate it; foldPgTypeof keeps such an argument as pg\_typeof\(name, arg, true\), and the executor evaluates arg before answering the folded type\.
+    - Probes identical to PG 18\.3 \(CHECK and NOT NULL domains, constants, a column, WHERE\); regress A/B over 28 cases unchanged; pin TestPort\_UnusedDomainCastChecked\.
+    - Found: EXPLAIN prints a folded pg\_typeof with its internal arguments and domain casts without their CoerceToDomain shape \(M0150\-0192, pre\-existing\)\.
+- [x] **M0150-0162 — CREATE FUNCTION accepts a polymorphic result type that no argument determines** \(filed 2027\-01\-02 by M0150\-0119; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: M0150\-0119
   - Proof: regress polymorphism: `create function anyctest\(anycompatible\) returns anycompatiblemultirange as $$ select $1 $$ language sql` succeeds on goopg; PG 18\.3 raises 42P13 `cannot determine result data type` with DETAIL `A result of type anycompatiblemultirange requires at least one input of type anycompatiblerange or anycompatiblemultirange\.` \(5 such statements in the case\)\. The leftover functions then make later calls `anyctest\(variadic array\[11, 12\]\)` fail `is not unique`\.
   - Scope: pg\_proc\.c / funcapi\.c check\_valid\_polymorphic\_signature at CREATE FUNCTION \(and CREATE AGGREGATE\), with its DETAIL variants per result pseudo\-type\.
+  - Done 2027\-01\-02: routine\_signature\.go checkRoutineSignature — ProcedureCreate's checks for CREATE FUNCTION and CREATE PROCEDURE: the result and every OUT / INOUT / TABLE column through parsefunc\.PolymorphicDetail \(check\_valid\_polymorphic\_signature, already used by CREATE AGGREGATE\), 42P13 `cannot determine result data type`, and an internal result without an internal input \(`unsafe use of pseudo\-type "internal"`\)\. Built\-in type OIDs come from RoutineTypeOID \(routineType answers 0 for them\)\.
+    - Movement: regress A/B vs HEAD polymorphism 65 \-> 13, multirangetypes 17 \-> 5, opr\_sanity 48 \-> 34, rangetypes 39 \-> 27, plpgsql 360 \-> 352, rangefuncs 160 \-> 156, 11 other cases unchanged; inventory polymorphism 66 \-> 13, multirangetypes 17 \-> 5, opr\_sanity 104 \-> 25, rangetypes 39 \-> 27, plpgsql 361 \-> 352, rangefuncs 160 \-> 156; 16 probe routines identical to PG 18\.3; pin TestPort\_PolymorphicSignatureChecked\.
 - [ ] **M0150-0163 — views and matviews have no pg\_depend rows, so pg\_dump orders a matview before the views it reads and the dump does not restore** \(filed 2027\-01\-02 by M0150\-0123; S2 — unrestorable dump; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -22244,6 +22386,189 @@ completion path.
   - Proof: `create table t\(a int\); create view v1 as select a from t; create view v2 as select a from v1 where a > 0; create materialized view m1 as select \* from v2;` then pg\_dump: `CREATE MATERIALIZED VIEW public\.m1` comes first and a restore into PG 18\.3 fails `relation "public\.v2" does not exist` \(probe 2027\-01\-02, same at HEAD 8235f91f5 before M0150\-0123\)\. goopg's pg\_depend has only the rowtype / array rows, no rule rows\.
   - Scope: DefineQueryRewrite's recordDependencyOnExpr for the rule \(normal dependencies of pg\_rewrite \_RETURN on every relation / column / function the query references\) and the rule's internal dependency on its view; pg\_dump's BuildArchiveDependencies reads them through the rule row M0150\-0123 now exposes\.
   - > **ESCALATION 2027\-01\-02 \(S2, unrestorable dump, REPRODUCED\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: a pg\_dump of views over views with a matview on top restores only with errors \(the matview is created first\)\.
+- [x] **M0150-0164 — TestWalReceiverStreamsRecordsToLocalWAL flakes under the loaded units run: "Server\.Run did not return within 2s of cancel"** \(filed 2027\-01\-02 by M0150\-0129; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0129
+  - Proof: the first units run of M0150\-0129 failed only here \(internal/replication/walsender\_wire\_test\.go:108, output kept in tmp/units\-flake\-walreceiver\.out\); `go test \-count=8 \-run TestWalReceiverStreamsRecordsToLocalWAL ./internal/replication/` passes, and the rerun of the units gate passed\. Likely the intermittent first\-run failure seen in the M0150\-0123 / M0150\-0124 loops\.
+  - Scope: find what keeps postmaster Server\.Run from returning after cancel while a walreceiver / walsender connection is open under CPU load \(a goroutine blocked on a socket read with no deadline, or a shutdown wait on a connection\), fix the shutdown path — not the 2 s timeout\.
+  - 2027\-01\-02 \(M0150\-0139 loop\): the same harness timed out in TestReplicationSlotFailoverOption \(`read: i/o timeout` then "Server\.Run did not return within 2s of cancel", tmp/units\-flake\-failover\.out\); `\-count=5` alone passes — the walsender wire test server's shutdown under load, not one test\.
+  - 2027\-01\-02 \(M0150\-0145 loop\): TestReplicationSlotFailoverOption and TestReplicationPhysicalSlotReservesOnlyOnRequest both failed with `read: i/o timeout` in the first units run \(tmp/units\-flake\-0145\.out\); the rerun passed\.
+  - Done 2027\-01\-02: the cause is fsync latency, not a shutdown bug\.
+    - CPU load alone \(16 busy loops, 60 runs; the whole package 3 times\) never failed; a disk load \(dd \+ sync loops\) reproduced it: 16 of 30 runs of the three tests failed with the exact units\-run signatures\. A slot save or WAL flush of the throwaway server took seconds, the client's 5 s read deadline expired, and Server\.Run — waiting for the connection still in fsync, as a PG backend would — missed the 2 s stop window\.
+    - Fix in the harness \(walsender\_wire\_test\.go startReplicationTestServerWithDir\): file\.SetFsync\(false\) for the server's life, restored in Cleanup — the fsync=off default the other throwaway test clusters use; the harness's tests are not parallel\.
+    - Evidence: under the same disk load 30 of 30 pass and the whole replication package passes; units PASS\.
+- [x] **M0150-0165 — WITH RECURSIVE … SEARCH / CYCLE clauses are not implemented: syntax error at or near "cycle"** \(filed 2027\-01\-02 by M0150\-0135; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0135
+  - Proof: `with recursive r\(f\) as \(select 1 union all select f\+1 from r where f < 3\) cycle f set c using path select \* from r` is a syntax error on goopg; PG 18\.3 runs it \(and with\.sql's SEARCH DEPTH / BREADTH FIRST and CYCLE cases, including the "could not identify an equality operator for type point" error for a point cycle column\)\.
+  - Scope: grammar opt\_search\_clause / opt\_cycle\_clause on common\_table\_expr, parse\_cte\.c analysis \(column checks, type of the mark column, equality operator of the cycle columns\), and rewriteSearchAndCycle \(rewriteSearchCycle\.c\) — the rewrite into an extra path / sequence column\.
+  - Done 2027\-01\-02: SEARCH DEPTH / BREADTH FIRST and CYCLE run as on PG\.
+    - Grammar: opt\_search\_clause / opt\_cycle\_clause after the CTE body \(TO / DEFAULT parsed as c\_expr\); the WITH router \(dispatch\.go withFollowerRouted\) skips the clauses, which sent the whole statement to the legacy parser\.
+    - internal/parser/search\_cycle\.go RewriteSearchCycle, called from the with\_clause actions: parse\_cte\.c's checks with PG's messages, codes and positions, then the rewriteSearchCycle\.c shape — the terms wrapped as "\*TLOCRN\*" / "\*TROCRN\*" subqueries, the sequence / mark / path columns added to the CTE, `WHERE mark <> TO value`\. A star in the recursive term that covers the CTE is expanded to its original columns, since PG expands it before the rewrite\.
+    - Evidence: regress with 605 → 190 \(A/B against HEAD: create\_index, create\_view, join, matview, rangefuncs, subselect, union unchanged\); TestPort\_CTESearchCycle pins the results and the 12 errors against PG 18\.3; units, tpch\-spotcheck, tpcds\-sf025 PASS\.
+    - Left: view deparse \(M0150\-0193\), EXPLAIN constant folding and the "\*DEPTH\*" field \(M0150\-0194\); ledger rows for the rest\.
+- [ ] **M0150-0166 — max\(\) / min\(\) over a composite whose column has no ordering return a value instead of failing in record\_cmp** \(filed 2027\-01\-02 by M0150\-0135; nearby, not worked; wrong results\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0135
+  - Proof: `create type cantcompare as \(p point, r float8\); create table cc\(f1 cantcompare\);` with two rows: `select max\(f1\) from cc` returns a row on goopg; PG raises "could not identify a comparison function for type point" \(record\_larger → record\_cmp\)\.
+  - Scope: the min / max transition for a composite argument \(executor operators\_join\_agg\.go and the JIT twin agg\_jit\.go\) must compare through the record comparator and report ctx\.recordOrderError once two values meet\.
+- [ ] **M0150-0167 — composite, base / shell and enum types are keyed by \(database, name\): a second schema cannot hold a type of the same name** \(filed 2027\-01\-02 by M0150\-0137; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0137
+  - Proof: with `dump\_test\.int42` \(a base or shell type\), `CREATE SCHEMA t3; CREATE TYPE t3\.int42` fails 42710 `type "int42" already exists`; `CREATE TYPE t3\.en AS ENUM \('a'\); CREATE TYPE public\.en AS ENUM \('a'\)` fails the same; two composites of one name coexist only when their attributes are equal \(CompositeType\.SameIn\)\. PG keys pg\_type by \(typname, typnamespace\) \(TYPENAMENSP\)\.
+  - Scope: as M0110\-0001e2a did for domains — compositeKey / enumKey / range keys gain the namespace OID; one entry resolver per registry \(`schema\.name` in that schema, a bare name by search\_path\); RegisterBaseTypeIn / RegisterCompositeTypeIn / RegisterEnum check duplicates per schema; DefineType's typeTaken \(executor/base\_type\.go\) and the enum / composite CREATE use the creation namespace \(TYPENAMENSP probe pgTypeByName\); drop CompositeType\.SameIn; ReplaceCompositeTypes and the restart reload key the same way\.
+  - 2027\-01\-02 \(M0150\-0152\): with `CREATE TYPE dump\_test\.ct AS \(a int\); CREATE TYPE public\.ct AS \(b int\)`, `COMMENT ON COLUMN dump\_test\.ct\.a` says relation "dump\_test\.ct" does not exist, COMMENT ON TYPE dump\_test\.ct says type does not exist and `'dump\_test\.ct'::regclass` fails; PG 18\.3 keeps both\.
+- [ ] **M0150-0168 — a user type's array named `\_name` is not a type in casts, column types and other type positions** \(filed 2027\-01\-02 by M0150\-0138; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0138
+  - Proof: after `CREATE DOMAIN dn AS numeric\(4,1\)` \(likewise an enum, composite, range or table rowtype\), `select '\{1\.5\}'::\_dn`, `create table u\(x \_dn\)` and `pg\_typeof\('\{a\}'::\_en\)` fail 42704 `type "\_dn" does not exist`; PG resolves the typname `\_dn` to dn\[\] \(`'\{1\.5\}'`, a column of type dn\[\], `en\[\]`\)\. `'\_dn'::regtype` works since M0150\-0138\.
+  - Scope: the parser cannot know user types, so a written `\_name` must become `name\[\]` \(ColumnType IsArray\) where a type name is first resolved against the catalog — parsefunc userType / statementType \(TypeNameError\) and the consumers that turn a ColumnType into catalog\.Type \(cast targets, column definitions, function signatures\) — when `\_name` is not itself a type\.
+- [ ] **M0150-0169 — an interval btree index gives no Index Only Scan: ORDER BY over it is a disabled Seq Scan \+ Sort** \(filed 2027\-01\-02 by M0150\-0139; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0139
+  - Proof: regress interval\.sql `CREATE INDEX ON INTERVAL\_TBL\_OF USING btree \(f1\); SET enable\_seqscan TO false; EXPLAIN \(COSTS OFF\) SELECT f1 FROM INTERVAL\_TBL\_OF r1 ORDER BY f1` is `Index Only Scan using interval\_tbl\_of\_f1\_idx` on PG 18\.3, `Sort → Seq Scan \(Disabled\)` on goopg; an index qual on the column does get an Index Only Scan with a recheck\-free cond\.
+  - Scope: optimizer lossyKeyType \(pathindexrestrict\.go\) / pathindexonly\.go refuse interval because the executor cannot decode an interval index key \(indexKeyColumnIsDecodable\); PG's interval btree key is the 16\-byte Interval \(time, day, month\), so the key must carry the fields, and an ordered index path must be offered when the index cannot return the value \(plain Index Scan\)\.
+- [ ] **M0150-0170 — a SQL\-standard function body records no dependencies, so its INSERT / UPDATE / DELETE statements cannot be deparsed and pg\_get\_function\_sqlbody stays NULL** \(filed 2027\-01\-02 by M0150\-0140; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0140
+  - Proof: `create table ft\(i int\); create function f\(a int\) returns int begin atomic select i \+ a from ft; end` — PG records pg\_depend \(function → ft\) and pg\_dump orders ft first; goopg records none\. With pg\_get\_function\_sqlbody returning the deparsed body \(tried in M0150\-0140\), goopg's pg\_dump emits the function before ft and the restore fails `relation "public\.ft" does not exist`\. Also `pg\_get\_functiondef` of `BEGIN ATOMIC INSERT INTO functest1 SELECT a \+ b; END` prints the stored text; PG prints `INSERT INTO functest1 \(i\)  SELECT \(functest\_s\_16\.a \+ functest\_s\_16\.b\)`\.
+  - Scope: recordDependencyOnExpr for the analyzed body at CREATE FUNCTION \(function → relations / columns / types / functions\), then return deparseSQLBody from pg\_get\_function\_sqlbody \(executor/expr\.go\); extend the deparser with INSERT / UPDATE / DELETE \(get\_insert\_query\_def …\)\.
+- [ ] **M0150-0171 — an error in a SQL function body has no caret in the CREATE FUNCTION text \(function\_parse\_error\_transpose\)** \(filed 2027\-01\-02 by M0150\-0140; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0140
+  - Proof: regress create\_function\_sql — `CREATE FUNCTION functest\_S\_xx\(x date\) RETURNS boolean LANGUAGE SQL RETURN x > 1` reports "operator does not exist: date > integer" without PG's `LINE 3:  RETURN x > 1;` caret; `CREATE FUNCTION test1 \(int\) RETURNS int LANGUAGE SQL AS 'SELECT $2;'` reports "there is no parameter $2" without PG's `LINE 2:  AS 'SELECT $2;';` caret \(the position mapped from the body string into the command, function\_parse\_error\_transpose in pg\_proc\.c\)\.
+  - Scope: at CREATE FUNCTION validation, translate a body error position into the position of the body in the statement text \(inside the quoted string for AS, the RETURN expression for the SQL\-standard form\)\.
+- [ ] **M0150-0172 — EXPLAIN does not inline a SQL\-standard set\-returning function: a Function Scan instead of the scan of its query** \(filed 2027\-01\-02 by M0150\-0140; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0140
+  - Proof: regress create\_function\_sql — `CREATE FUNCTION functest\_sri2\(\) RETURNS SETOF int LANGUAGE SQL STABLE BEGIN ATOMIC SELECT \* FROM functest3; END; EXPLAIN \(verbose, costs off\) SELECT \* FROM functest\_sri2\(\)` is `Seq Scan on temp\_func\_test\.functest3 / Output: functest3\.a` on PG 18\.3, a Function Scan on goopg; for the quoted\-body functest\_sri1 goopg inlines but prints `Output: a` \(PG `functest3\.a`\)\.
+  - Scope: inline\_set\_returning\_function for a BEGIN ATOMIC body \(prosqlbody\), and the qualified Output of the inlined scan\.
+- [ ] **M0150-0173 — ANALYZE's pg\_statistic rows are not PG's: correlation in slot 3 with slot 2 empty, staop 98 for every type, stacoll 0 for a collatable column** \(filed 2027\-01\-02 by M0150\-0142; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0142
+  - Proof: `create table st\(a int, b text\); insert … ; analyze st; select staattnum, stakind1, stakind2, stakind3, staop1, stacoll1 from pg\_statistic where starelid = 'st'::regclass` — PG: `1|1|3|0|96|0` and `2|1|3|0|98|100` \(slots filled in order, int4eq / texteq, the column's collation\); goopg: `1|1|0|3|98|0` and `2|1|0|3|98|0`\.
+  - Scope: executor buildUserPGStatisticRowTyped \(pg18\_user\_catalog\_rows\.go\) fills slots in compute\_scalar\_stats order \(MCV, histogram, correlation — a slot only when present\), staop from the type's default btree operators \(eq for MCV, lt for histogram / correlation\), stacoll from the column's collation; the readers that assume a fixed slot \(catalog\.DecodePGStatisticPhysicalRow, the startup loadStatisticsFromHeap, pg\_restore\_attribute\_stats' import\) must find a kind by searching the slots \(get\_attstatsslot\), as PG does\.
+- [ ] **M0150-0174 — pg\_statistic\_ext\_data cannot be read: relation does not exist** \(filed 2027\-01\-02 by M0150\-0142; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0142
+  - Proof: as the superuser `select count\(\*\) from pg\_catalog\.pg\_statistic\_ext\_data` is 42P01; PG returns the rows of the built extended statistics \(SELECT revoked from PUBLIC\)\.
+  - Scope: as pg\_statistic in M0150\-0142 — a virtual relation over the catalog heap \(or the extended\-statistics registry\) with PG's columns \(stxoid, stxdinherit, stxdndistinct, stxddependencies, stxdmcv, stxdexpr\)\.
+- [ ] **M0150-0175 — btree on tsvector and tsquery is refused with 0A000** \(filed 2027\-01\-02 by M0150\-0144; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0144
+  - Proof: `create table t\(v tsvector\); create index on t\(v\)` fails with 0A000 btree v0 only supports int4 / numeric keys; PG builds it \(tsvector\_ops / tsquery\_ops, tsvector\_cmp / tsquery\_cmp\)\.
+  - First step: key\_image\.go already has order keys for both \(tsearch AppendKey\); the btree key also has to decode back to the value for index\-only scans, or the index must be marked as not returning it\.
+- [ ] **M0150-0176 — a btree key longer than 2704 bytes is refused; PG compresses it first** \(filed 2027\-01\-02 by M0150\-0144; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0144
+  - Proof: `create table lk\(t text\); create index on lk\(t text\_pattern\_ops\); insert into lk select repeat\('ab', 1500\)` fails \(index row size 3016 exceeds btree version 4 maximum 2704\); PG stores it, because index\_form\_tuple compresses a varlena key \(toast\_compress\_datum\)\.
+- [ ] **M0150-0177 — the INCLUDE columns of a btree give no Index Only Scan** \(filed 2027\-01\-02 by M0150\-0144; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0144
+  - Proof: `create index on inc\(a\) include \(b\)`, vacuum analyze, then `explain \(costs off\) select a, b from inc where a < 5` is an Index Scan; PG gives an Index Only Scan\. Check first whether the INCLUDE values are stored in the index tuples at all\.
+- [ ] **M0150-0178 — ORDER BY on a macaddr, bit, varbit, oidvector or int2vector column sorts instead of reading its btree in order** \(filed 2027\-01\-02 by M0150\-0144; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0144
+  - Proof: with enable\_seqscan off, `explain \(costs off\) select m from mm order by m` over a btree on macaddr is Sort over a disabled Seq Scan; PG is an Index Only Scan\. uuid and int4 get the ordered scan, and WHERE searches on all these types use the index\. Look for the type list the optimizer uses to give a btree path its pathkeys\.
+- [ ] **M0150-0179 — EXPLAIN prints bit, varbit and oidvector constants with the wrong cast** \(filed 2027\-01\-02 by M0150\-0144; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0144
+  - Proof: PG prints `Filter: \(vb > '1'::bit varying\)`, `Filter: \(b > '1000'::"bit"\)` and `Index Cond: \(o > '1'::oidvector\)`; goopg prints `\('1'\)::bit varying`, `'1000'` \(no cast\), `'1'` in an Index Cond of varbit, and `'1'::oid\[\]` for the oidvector literal\. The results are right\.
+- [ ] **M0150-0180 — pg\_statistic\_ext\.stxkeys is always empty** \(filed 2027\-01\-02 by M0150\-0144; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0144
+  - Proof: after `create statistics st1 on a, b from inc2`, `select stxkeys from pg\_statistic\_ext` is empty; PG gives `1 2`\. catalog\.go builds the virtual row with stxkeys ""\.
+- [ ] **M0150-0181 — a one\-row VALUES with a cast cell is not pulled up: `select a from \(values \(1::numeric\)\) v\(a\) order by a \+ 1` keeps a Sort over an unfolded expression** \(filed 2027\-01\-02 by M0150\-0147; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0147
+  - Proof: PG 18\.3 prints `Result  Output: '1'::numeric, '2'::numeric` \(the constant sort key is dropped\); goopg prints a Sort with `Sort Key: \(\('1'::numeric \+ '1'::numeric\)\)`\. valuesRowLiterals takes only folded literals, and the cast cell stays a CastExpr; the numeric addition is not folded either\.
+- [ ] **M0150-0182 — a one\-row VALUES joined to another relation is not pulled up: Nested Loop instead of PG's scan with a Filter** \(filed 2027\-01\-02 by M0150\-0147; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0147
+  - Proof: `explain \(verbose, costs off\) select v\.a, t\.x from \(values \(1\)\) v\(a\) join generate\_series\(1,2\) t\(x\) on t\.x = v\.a` is a Nested Loop with `Join Filter: \(1 = t\.x\)` over a Result; PG 18\.3 gives `Function Scan on pg\_catalog\.generate\_series t  Filter: \(t\.x = 1\)` \(the VALUES becomes an RTE\_RESULT, which remove\_useless\_result\_rtes drops\)\.
+- [ ] **M0150-0183 — a Filter over a multi\-row VALUES names the column `a`; PG prints `"\*VALUES\*"\.column1`** \(filed 2027\-01\-02 by M0150\-0147; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0147
+  - Proof: `explain \(verbose, costs off\) select a from \(values \(1\), \(2\)\) v\(a\) where a \> 1 \+ 0` prints `Filter: \(a \> 1\)`; PG 18\.3 prints `Filter: \("\*VALUES\*"\.column1 \> 1\)` \(the Values Scan's own column names\)\. Same on HEAD\.
+- [ ] **M0150-0184 — pg\_views has no definition for the initdb views** \(filed 2027\-01\-02 by M0150\-0148; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0148
+  - pg\_views lists the initdb views \(pg\_catalog, information\_schema\) with a NULL definition; PG 18\.3 prints each one's pg\_get\_viewdef \(regress rules: `SELECT viewname, definition FROM pg\_views WHERE schemaname = 'pg\_catalog'`\)\. goopg computes those views as virtual tables and keeps no stored query\.
+  - The rules ratchet is 2679 for the NULL definitions \(M\-NIGHTLY AI\-20270101\-050132\-001\); lower internal/testport/testdata/regress\_differing\_lines\.csv when they land\.
+  - First step: carry the definitions as generated text from a PG 18\.3 initdb \(like the pg\_proc rows\)\.
+- [ ] **M0150-0185 — information\_schema view columns are text, not the sql\_identifier / character\_data / yes\_or\_no domains** \(filed 2027\-01\-02 by M0150\-0148; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0148
+  - Proof: `select pg\_typeof\(table\_name\), pg\_typeof\(is\_updatable\), pg\_typeof\(view\_definition\) from information\_schema\.views limit 1` is text, text, text; PG 18\.3 gives information\_schema\.sql\_identifier, information\_schema\.yes\_or\_no, information\_schema\.character\_data\.
+- [ ] **M0150-0186 — information\_schema\.columns does not exist** \(filed 2027\-01\-02 by M0150\-0148; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0148
+  - Proof: `select table\_name, column\_name, is\_updatable from information\_schema\.columns` is 42P01; PG 18\.3 lists every column the user can see, is\_updatable from pg\_column\_is\_updatable \(now implemented\)\.
+- [ ] **M0150-0187 — a foreign table always counts as updatable: postgres\_fdw's updatable option is not consulted** \(filed 2027\-01\-02 by M0150\-0148; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0148
+  - relation\_is\_updatable asks the FDW \(postgresIsForeignRelUpdatable: the server / table option updatable, default true\); goopg's RelationIsUpdatable returns every event for relkind f\. With `OPTIONS \(updatable 'false'\)`, PG's pg\_relation\_is\_updatable is 0\.
+- [ ] **M0150-0188 — COPY FROM reports "missing data" before the input error of an earlier column** \(filed 2027\-01\-02 by M0150\-0150; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0150
+  - Proof: `printf 'x\\n' \| psql \-c "copy cp from stdin"` into `cp\(a int, b text\)` raises `missing data for column "b"` \(CONTEXT `COPY cp, line 1: "x"`\); PG 18\.3 raises 22P02 `invalid input syntax for type integer: "x"` with CONTEXT `COPY cp, line 1, column a: "x"` — NextCopyFrom converts the fields in order and reports the missing column only when it reaches it\. Same from a file and a program\.
+- [ ] **M0150-0189 — pg\_tables leaves out the system catalogs, and its name columns are text** \(filed 2027\-01\-02 by M0150\-0156; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0156
+  - Proof: `select count\(\*\) from pg\_tables where schemaname = 'pg\_catalog'` is 4 \(PG 18\.3: 64\) — the catalogs goopg serves as virtual relations \(pg\_class, pg\_proc, …\) are skipped; `select pg\_typeof\(tablename\) from pg\_tables` is text \(PG: name, as schemaname, tableowner and tablespace\)\.
+- [ ] **M0150-0190 — REINDEX \(VERBOSE\) SYSTEM prints nothing; DATABASE omits the information\_schema tables** \(filed 2027\-01\-02 by M0150\-0158; split off\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0158
+  - Proof: PG 18\.3 prints 223 INFO lines for `REINDEX \(VERBOSE\) SYSTEM` \(each catalog index, then `table "pg\_catalog\.x" was reindexed`, in pg\_class heap\-scan order — ReindexMultipleTables\); goopg prints none \(reindex\_catalog\.go reindexCatalogIndex\)\. `REINDEX \(VERBOSE\) DATABASE` in PG also reports the TOAST indexes of information\_schema\.sql\_features, sql\_implementation\_info, sql\_parts and sql\_sizing, which goopg serves as virtual tables\.
+- [ ] **M0150-0191 — a SQL function body that names an argument is not checked against the result type** \(filed 2027\-01\-02 by M0150\-0160; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0160
+  - Proof: `CREATE FUNCTION c3\(x text\) RETURNS int LANGUAGE sql AS 'select x'` succeeds on goopg; PG 18\.3 raises `return type mismatch … Actual return type is text\.` — the body is analysed with the parameter names bound \(sql\_fn\_param\_ref\); goopg's CREATE\-time planning of the body does not resolve `x` and skips the check \(`$1` works\)\.
+- [ ] **M0150-0192 — EXPLAIN VERBOSE deparses pg\_typeof and domain casts wrongly** \(filed 2027\-01\-02 by M0150\-0161; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0161
+  - Proof: with `create domain d as int check \(value > 0\)` and `t61\(a int\)`, `explain \(verbose, costs off\) select pg\_typeof\(a\), pg\_typeof\(a::d\), \(a::d\) \+ 1, 2::d, \(3::d\)::int from t61` prints `pg\_typeof\('integer'\)`, `pg\_typeof\(16385, \(a\)::d, true\)`, `\(\(a\)::d \+ 1\)`, `'2'::d`, `3`; PG 18\.3 prints `pg\_typeof\(a\)`, `pg\_typeof\(\(a\)::d\)`, `\(\(\(a\)::d\)::integer \+ 1\)`, `\(2\)::d`, `\(\(3\)::d\)::integer` — the folded pg\_typeof should show its original argument, and a CoerceToDomain over a constant is not folded into the literal\.
+- [ ] **M0150-0193 — pg\_get\_viewdef of a view whose CTE has SEARCH / CYCLE prints the rewritten query, not the clause** \(filed 2027\-01\-02 by M0150\-0165; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0165
+  - Proof: regress with, `create temp view v_search as with recursive search\_graph … search depth first by f, t set seq …; select pg\_get\_viewdef\('v\_search'\)` shows the "\*TLOCRN\*" / "\*TROCRN\*" subqueries and the seq column on goopg; PG prints the original query and `\) SEARCH DEPTH FIRST BY f, t SET seq`\. v\_cycle1 / v\_cycle2 print the view's source text instead of the deparse\.
+  - Scope: keep the SEARCH / CYCLE clause on CommonTableExpr through the view's stored query \(PG rewrites in the rewriter, after the rule is stored\) and deparse it as ruleutils\.c get\_with\_clause does\.
+- [ ] **M0150-0194 — EXPLAIN VERBOSE of SEARCH / CYCLE: constant ROW / ARRAY\[ROW\] are not folded and the depth field is not "\*DEPTH\*"** \(filed 2027\-01\-02 by M0150\-0165; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0165
+  - Proof: regress with, EXPLAIN \(verbose, costs off\) of the SEARCH / CYCLE queries: goopg prints `ARRAY\[ROW\(1\)\]`, `ROW\('0'::bigint, 1\)` and `ROW\(\(\(test\_1\.y\)\.f1 \+ 1\), …\)`; PG prints `'\{\(1\)\}'::record\[\]`, `'\(0,1\)'::record` and `ROW\(int8inc\(\(test\_1\.y\)\."\*DEPTH\*"\), …\)`\.
+  - Scope: eval\_const\_expressions folds a ROW / ARRAY of constants into a Const; the breadth\-first sequence row needs its first field named "\*DEPTH\*" and the step int8inc, as rewriteSearchCycle\.c builds them\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
