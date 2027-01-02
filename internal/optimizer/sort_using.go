@@ -14,7 +14,13 @@ import (
 func sortKey(cat catalog.Catalog, sb parser.SortBy, e Expr) (SortKey, error) {
 	k := SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)}
 	if sb.UsingOp == "" {
-		return k, checkOrderingType(e, sb.Expr.Pos())
+		// addTargetToSortList reports at the ORDER BY item, which sb.Pos()
+		// keeps after sb.Expr has become the select-list expression it names.
+		pos := sb.Pos()
+		if pos <= 0 {
+			pos = sb.Expr.Pos()
+		}
+		return k, checkOrderingType(cat, e, pos)
 	}
 	if cat == nil && sb.UsingOp != "<" && sb.UsingOp != ">" {
 		return k, &PlanError{Pos: sb.UsingPos(), Code: "XX000", Message: "no catalog to look up operator " + sb.UsingOp}

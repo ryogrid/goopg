@@ -2303,7 +2303,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// A deduplicating set operation compares its columns for
 			// equality (get_sort_group_operators). M0149-0001h1a41.
 			if !seg.opAll {
-				if err := checkSetOpEquality(acc.Output(), s); err != nil {
+				if err := checkSetOpEquality(cat, acc.Output(), s); err != nil {
 					return nil, err
 				}
 			}
@@ -3815,7 +3815,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// transformDistinctClause: every DISTINCT key needs an equality
 	// operator (M0149-0001h1a41).
 	if s.Distinct && len(s.DistinctOn) == 0 {
-		if err := checkDistinctEquality(out.Output(), s); err != nil {
+		if err := checkDistinctEquality(cat, out.Output(), s); err != nil {
 			return nil, err
 		}
 	}
@@ -11449,7 +11449,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if c, ok := r.(*ColumnRef); ok {
 			groupByInputCol[c.Index] = idx
 		}
-		if err := checkEqualityType(r, written.Pos()); err != nil {
+		if err := checkEqualityType(cat, r, written.Pos()); err != nil {
 			return nil, nil, nil, nil, err
 		}
 		item := GroupItem{Key: idx, Input: -1, Target: targetNumber(g, s.Targets), Expr: r}
@@ -13611,6 +13611,31 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 				// `f1::text` → `f1`). M0134-0001 P3b.
 				return AggregateCall{}, &PlanError{Pos: exprLocationPos(ob.Expr), Code: "42P10",
 					Message: "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"}
+			}
+		}
+	}
+
+	// transformAggregateCall: the DISTINCT arguments are group keys, so each
+	// needs an equality operator (transformDistinctClause), and then an
+	// ordering one, since DISTINCT aggregates sort their input — both at the
+	// argument. M0150-0135.
+	if fc.Distinct {
+		args := make([]Expr, len(fc.Args))
+		for i := range fc.Args {
+			e, err := resolveArg(i)
+			if err != nil {
+				return AggregateCall{}, err
+			}
+			args[i] = e
+			if err := checkEqualityType(cat, e, exprLocationPos(fc.Args[i])); err != nil {
+				return AggregateCall{}, err
+			}
+		}
+		for i, e := range args {
+			if t := exprType(e); typeLacksSortGroupOp(cat, t, true) {
+				return AggregateCall{}, &PlanError{Pos: exprLocationPos(fc.Args[i]), Code: "42883",
+					Message: fmt.Sprintf("could not identify an ordering operator for type %s", sortGroupTypeName(cat, e, t)),
+					Detail:  "Aggregates with DISTINCT must be able to sort their inputs."}
 			}
 		}
 	}
