@@ -12,7 +12,8 @@ import (
 // after ALTER TABLE ... ADD COLUMN ... DEFAULT, for a built-in, enum and array
 // element type and with the session's DateStyle, and pg_stats over
 // pg_statistic.stavalues*. M0150-0030 found the raw bytes printed instead.
-// The expected values are PostgreSQL 18.3's.
+// RowDescription types them anyarray (M0150-0134). The expected values are
+// PostgreSQL 18.3's.
 func TestPort_AnyarrayOutput(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts servers")
@@ -51,5 +52,12 @@ INSERT INTO s SELECT ARRAY['a', 'b'] FROM generate_series(1, 100);
 ANALYZE s`)
 	if got, want := n.SafePSQL("postgres", "SELECT most_common_vals FROM pg_stats WHERE tablename = 's' AND attname = 'x'"), `{"{a,b}"}`; got != want {
 		t.Errorf("pg_stats.most_common_vals of a text[] column: %s, want %s", got, want)
+	}
+	// RowDescription types the columns anyarray (OID 2277), not text, as PG
+	// does; attoptions and attfdwoptions are text[]. M0150-0134.
+	const desc = `SELECT attoptions, attfdwoptions, attmissingval FROM pg_attribute LIMIT 1 \gdesc
+SELECT most_common_vals, histogram_bounds, most_common_elems FROM pg_stats LIMIT 1 \gdesc`
+	if got, want := n.SafePSQL("postgres", desc), "attoptions|text[]\nattfdwoptions|text[]\nattmissingval|anyarray\nmost_common_vals|anyarray\nhistogram_bounds|anyarray\nmost_common_elems|anyarray"; got != want {
+		t.Errorf("RowDescription types:\n%s\nwant:\n%s", got, want)
 	}
 }

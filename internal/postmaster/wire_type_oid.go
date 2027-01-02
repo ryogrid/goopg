@@ -143,12 +143,20 @@ func domainBaseWireType(cat catalog.Catalog, dbOid uint32, d *catalog.Domain) wi
 	return wireType{oid: catalog.OIDText, length: -1, typmod: -1}
 }
 
+// oidAnyArray is pg_type's anyarray (ANYARRAYOID).
+const oidAnyArray = 2277
+
 // builtinWireTypeOID resolves a lower-case type name the typeOIDFor switch does
 // not list, by goopg's name table and then by pg_catalog's format_type
 // spelling. A name that is not a type a value can have stays text: "unknown" is
 // the planner's unresolved type (PG resolves such output to text), and the
-// any* pseudo-types never describe a result column.
+// any* pseudo-types never describe a result column — except anyarray, the
+// declared type of pg_attribute.attmissingval, pg_statistic's stavaluesN and
+// pg_stats' value columns, which PG sends as itself (OID 2277). M0150-0134.
 func builtinWireTypeOID(name string) uint32 {
+	if name == "anyarray" {
+		return oidAnyArray
+	}
 	if name == "unknown" || isAnyPseudoType(name) {
 		return catalog.OIDText
 	}
