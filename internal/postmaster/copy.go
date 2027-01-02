@@ -307,6 +307,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	}
 	ectx := s.newExecContext()
+	ectx.DataDir = s.cfg.DataDir // a COPY … PROGRAM runs in the data directory
 	defer ectx.EndJit()
 	defer ectx.CloseSubPlans()
 	own.ectx = ectx
@@ -457,7 +458,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	plan = node.(*optimizer.Copy)
 	switch plan.Direction {
 	case optimizer.CopyTo:
-		if plan.Endpoint == optimizer.CopyEndpointFile {
+		if plan.Endpoint == optimizer.CopyEndpointFile || plan.Endpoint == optimizer.CopyEndpointProgram {
 			// Server-side COPY TO 'file': write file directly, no wire
 			// CopyOutResponse/CopyData framing. M0134-0107.
 			count, err := executor.RunCopyToFile(ectx, plan)
@@ -476,7 +477,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		}
 		return finish(count)
 	case optimizer.CopyFrom:
-		if plan.Endpoint == optimizer.CopyEndpointFile {
+		if plan.Endpoint == optimizer.CopyEndpointFile || plan.Endpoint == optimizer.CopyEndpointProgram {
 			// Server-side COPY FROM 'file': read file directly and insert rows.
 			count, err := executor.RunCopyFromFile(ectx, plan)
 			if err != nil {
@@ -561,7 +562,7 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 
 	switch plan.Direction {
 	case optimizer.CopyTo:
-		if plan.Endpoint == optimizer.CopyEndpointFile {
+		if plan.Endpoint == optimizer.CopyEndpointFile || plan.Endpoint == optimizer.CopyEndpointProgram {
 			// Server-side COPY TO 'file' writes on the server with no wire
 			// interaction, so it works inline. M0134-0107.
 			count, err := executor.RunCopyToFile(ectx, plan)
@@ -582,7 +583,7 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 		}
 		return w.WriteCommandComplete(fmt.Sprintf("COPY %d", count))
 	case optimizer.CopyFrom:
-		if plan.Endpoint == optimizer.CopyEndpointFile {
+		if plan.Endpoint == optimizer.CopyEndpointFile || plan.Endpoint == optimizer.CopyEndpointProgram {
 			// Server-side COPY FROM 'file' reads on the server with no
 			// wire interaction, so it works inline.
 			count, err := executor.RunCopyFromFile(ectx, plan)

@@ -116,8 +116,37 @@ func RunCopyToFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	if plan == nil || plan.Direction != optimizer.CopyTo {
 		return 0, &ExecError{Code: "XX000", Message: "RunCopyToFile: plan is nil or not CopyTo"}
 	}
-	if plan.Endpoint != optimizer.CopyEndpointFile || plan.Filename == "" {
+	if plan.Endpoint != optimizer.CopyEndpointFile && plan.Endpoint != optimizer.CopyEndpointProgram || plan.Filename == "" {
 		return 0, &ExecError{Code: "XX000", Message: "RunCopyToFile: not a file endpoint"}
+	}
+	if plan.Endpoint == optimizer.CopyEndpointProgram { // M0150-0150
+		prog, _, pw, perr := startCopyProgram(ctx, plan)
+		if perr != nil {
+			return 0, perr
+		}
+		w := bufio.NewWriter(pw)
+		writeErr := func(err error) error {
+			return &ExecError{Code: "58030", Message: fmt.Sprintf("could not write to COPY program: %s", errnoText(err))}
+		}
+		count, _, err := runCopyToCore(ctx, plan, func(line []byte) error {
+			if _, werr := w.Write(line); werr != nil {
+				return writeErr(werr)
+			}
+			return nil
+		}, nil)
+		if err == nil {
+			if ferr := w.Flush(); ferr != nil {
+				err = writeErr(ferr)
+			}
+		}
+		if err != nil {
+			prog.abort()
+			return count, err
+		}
+		if err := prog.finish(true); err != nil {
+			return count, err
+		}
+		return count, nil
 	}
 	f, err := openCopyFile(plan)
 	if err != nil {
@@ -1168,7 +1197,7 @@ func rejectCopyProgram(plan *optimizer.Copy) error {
 // using the same CopyFromExecutor path as COPY FROM STDIN.
 // The file must use PostgreSQL's COPY TEXT format (tab-separated, \N for NULL).
 func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
-	if plan.Endpoint != optimizer.CopyEndpointFile || plan.Filename == "" {
+	if plan.Endpoint != optimizer.CopyEndpointFile && plan.Endpoint != optimizer.CopyEndpointProgram || plan.Filename == "" {
 		return 0, &ExecError{Code: "XX000", Message: "RunCopyFromFile: not a file endpoint"}
 	}
 	if plan.Table == nil {
@@ -1177,17 +1206,42 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
 		return 0, err
 	}
-	f, err := openCopyFile(plan)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
 	// Build a CopyFromExecutor directly (bypassing rejectFileEndpoint).
 	fe, err := newCopyFromExecutor(ctx, plan)
 	if err != nil {
 		return 0, err
 	}
+	var f io.Reader
+	if plan.Endpoint == optimizer.CopyEndpointProgram { // M0150-0150
+		prog, r, _, perr := startCopyProgram(ctx, plan)
+		if perr != nil {
+			return 0, perr
+		}
+		f = r
+		reachedEOF := false
+		n, err := copyFromReader(fe, plan, f, &reachedEOF)
+		if err != nil {
+			prog.abort()
+			return n, err
+		}
+		if err := prog.finish(reachedEOF); err != nil {
+			return n, err
+		}
+		return n, nil
+	}
+	file, err := openCopyFile(plan)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	f = file
+	var reachedEOF bool
+	return copyFromReader(fe, plan, f, &reachedEOF)
+}
+
+// copyFromReader feeds the COPY data in f to fe; reachedEOF reports that the
+// whole of f was read (not stopped at a \. line).
+func copyFromReader(fe *CopyFromExecutor, plan *optimizer.Copy, f io.Reader, reachedEOF *bool) (int64, error) {
 
 	// FORMAT binary: the file is a PGCOPY stream, fed through the same binary
 	// reader COPY FROM STDIN uses. Before this the file was split into text
@@ -1199,6 +1253,7 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 			return 0, &ExecError{Code: "58030", Pos: plan.Pos(),
 				Message: fmt.Sprintf("error reading COPY file: %v", rerr)}
 		}
+		*reachedEOF = true
 		if _, err := fe.PushBinaryData(data); err != nil {
 			return fe.rowsIn, err
 		}
@@ -1216,6 +1271,7 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 				Message: fmt.Sprintf("error reading COPY file: %v", rerr)}
 		}
 		if len(line) == 0 {
+			*reachedEOF = true
 			break
 		}
 		line = bytes.TrimSuffix(line, []byte("\n"))

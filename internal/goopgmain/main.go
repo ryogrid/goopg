@@ -432,7 +432,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// goes away, a later log write must fail with EPIPE. Without this, Go
 	// kills the process on a broken-pipe write to fd 1 or 2, and
 	// postmaster.pid is left behind. M0095-0004f2.
-	signal.Ignore(syscall.SIGPIPE)
+	// Caught rather than ignored (M0150-0150): the write still fails with
+	// EPIPE, but a program goopg starts gets SIGPIPE's default action, as PG's
+	// OpenPipeStream gives a COPY … PROGRAM (an ignored signal stays ignored
+	// across exec, a caught one does not).
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	// SIGHUP is caught from here on, as the postmaster's handler is
 	// installed before the startup process runs: until the server's own
 	// reload handler is live, a SIGHUP (pg_ctl reload finds the pid in the

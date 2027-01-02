@@ -54,9 +54,6 @@ func (o *copyOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
-	if err := rejectCopyProgram(o.plan); err != nil {
-		return nil, err
-	}
 	run := RunCopyFromFile
 	if o.plan.Direction == optimizer.CopyTo {
 		run = RunCopyToFile
