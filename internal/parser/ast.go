@@ -1041,6 +1041,29 @@ type CommonTableExpr struct {
 	Query        *SelectStmt
 	DMLBody      Stmt   // INSERT/UPDATE/DELETE/MERGE CTE body (nil for SELECT CTEs)
 	Materialized string // "", "materialized", or "not materialized" (M0097-0047)
+	// Search and Cycle are the SEARCH / CYCLE clauses of a recursive CTE
+	// (gram.y opt_search_clause / opt_cycle_clause); RewriteSearchCycle turns
+	// them into extra columns of the query at parse time. M0150-0165.
+	Search *CTESearchClause `dump:"omitempty"`
+	Cycle  *CTECycleClause  `dump:"omitempty"`
+}
+
+// CTESearchClause is `SEARCH {DEPTH|BREADTH} FIRST BY cols SET seq`.
+type CTESearchClause struct {
+	pos          int
+	Cols         []string
+	BreadthFirst bool
+	SeqColumn    string
+}
+
+// CTECycleClause is `CYCLE cols SET mark [TO v DEFAULT d] USING path`.
+type CTECycleClause struct {
+	pos         int
+	Cols        []string
+	MarkColumn  string
+	MarkValue   Expr // nil: TRUE
+	MarkDefault Expr // nil: FALSE
+	PathColumn  string
 }
 
 // Pos returns the position of the CTE's declaring identifier.

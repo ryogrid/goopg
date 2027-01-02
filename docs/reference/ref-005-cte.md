@@ -70,7 +70,13 @@ WITH RECURSIVE r AS (
 ) CYCLE id SET is_cycle USING path
 ```
 
-goopg does not support SEARCH or CYCLE.
+goopg supports both since M0150-0165. `internal/parser/search_cycle.go`
+(RewriteSearchCycle, called from the `with_clause` grammar actions) runs
+parse_cte.c's checks and then rewrites the CTE as rewriteSearchCycle.c does:
+the two terms become `"*TLOCRN*"` / `"*TROCRN*"` subqueries and the sequence,
+mark and path columns are added to the CTE. PG rewrites after analysis, goopg
+at parse time, so view deparse shows the rewritten query (M0150-0193) and a
+non-recursive term selecting `*` needs a CTE column list.
 
 ### Recursive CTE WorkTableScan
 
@@ -102,8 +108,8 @@ statement types), but it is not tested.
 
 ### P2: SEARCH and CYCLE
 
-Implement SEARCH (DEPTH/BREADTH FIRST) and CYCLE detection for
-recursive CTEs. These are essential for graph traversal queries.
+Done (M0150-0165). Left: deparse (M0150-0193) and EXPLAIN constant folding
+(M0150-0194).
 
 ### P2: CTE Materialisation
 

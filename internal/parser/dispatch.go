@@ -293,15 +293,33 @@ func withFollowerRouted(toks []Token) bool {
 			}
 			continue
 		}
-		if depth > 0 || tok.Kind != TokenKeyword {
+		if depth > 0 || tok.Kind != TokenKeyword && tok.Kind != TokenIdent {
 			continue
 		}
 		kw := strings.ToLower(tok.Value)
+		clause := (kw == "search" || kw == "cycle") && toks[i-1].Kind == TokenSymbol && toks[i-1].Value == ")"
+		if tok.Kind == TokenIdent && !clause {
+			continue
+		}
+		if clause {
+			kw = "cte " + kw
+		}
 		switch kw {
 		case "as", "recursive", "materialized", "not":
 			// Words of the WITH clause itself: `WITH RECURSIVE`, `AS [NOT]
 			// MATERIALIZED (`. RECURSIVE used to reach the default arm, so
 			// EVERY recursive CTE — routedStmts["recursive"] — stayed legacy.
+			continue
+		case "cte search", "cte cycle":
+			// A CTE's SEARCH ... SET col / CYCLE ... USING col clause
+			// (M0150-0165): skip to the word ending it and the column after.
+			end := "set"
+			if kw == "cte cycle" {
+				end = "using"
+			}
+			for i++; i < len(toks) && !strings.EqualFold(toks[i].Value, end); i++ {
+			}
+			i++
 			continue
 		default:
 			if !routedStmts[kw] && i+1 < len(toks) && isCTENameFollower(toks[i+1]) {

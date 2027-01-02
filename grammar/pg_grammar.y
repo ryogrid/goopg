@@ -58,7 +58,7 @@
 %type <stmt>	stmt SelectStmt simple_select base_select select_with_parens select_no_parens select_bare
 %type <node>	setop_tail setop_op
 %type <ctes>	cte_list
-%type <node>	cte_item
+%type <node>	cte_item opt_search_clause opt_cycle_clause
 %type <stmt>	cte_dml_body
 %type <str>	opt_materialized
 %type <str>	opt_cons_tablespace
@@ -2133,15 +2133,27 @@ opt_with_clause:
 with_clause:
 		WITH cte_list
 			{
-				$$ = NewWithClause($<p>1, false, val($2))
+				w := NewWithClause($<p>1, false, val($2))
+				if se := RewriteSearchCycle(w); se != nil {
+					raiseErr(yylex, se)
+				}
+				$$ = w
 			}
 	| WITH_LA cte_list
 			{
-				$$ = NewWithClause($<p>1, false, val($2))
+				w := NewWithClause($<p>1, false, val($2))
+				if se := RewriteSearchCycle(w); se != nil {
+					raiseErr(yylex, se)
+				}
+				$$ = w
 			}
 	| WITH RECURSIVE cte_list
 			{
-				$$ = NewWithClause($<p>1, true, val($3))
+				w := NewWithClause($<p>1, true, val($3))
+				if se := RewriteSearchCycle(w); se != nil {
+					raiseErr(yylex, se)
+				}
+				$$ = w
 			}
 
 cte_list:
@@ -2165,7 +2177,7 @@ cte_list:
 /* cte_item — gram.y :13030ish subset: SELECT body only (DML bodies arrive
    with P3). MATERIALIZED markers per M0097-0047. */
 cte_item:
-		ColId cte_col_list AS opt_materialized select_with_parens
+		ColId cte_col_list AS opt_materialized select_with_parens opt_search_clause opt_cycle_clause
 			{
 				sub, ok := $5.(*SelectStmt)
 				if !ok || sub == nil {
@@ -2174,6 +2186,8 @@ cte_item:
 				mat := $4
 				cte := NewCommonTableExpr($<p>1, $1, $2, sub)
 				cte.Materialized = mat
+				cte.Search, _ = $6.(*CTESearchClause)
+				cte.Cycle, _ = $7.(*CTECycleClause)
 				$$ = &cteItem{cte: cte}
 			}
 	/* Data-modifying CTEs — gram.y common_table_expr's PreparableStmt body.
@@ -2188,6 +2202,31 @@ cte_item:
 				cte.Materialized = $4
 				cte.DMLBody = $6.(Stmt)
 				$$ = &cteItem{cte: cte}
+			}
+
+/* gram.y opt_search_clause / opt_cycle_clause (M0150-0165). The TO / DEFAULT
+   values are AexprConst upstream; c_expr is parsed and RewriteSearchCycle
+   keeps only literals. */
+opt_search_clause:
+		/* empty */ { $$ = nil }
+	| SEARCH DEPTH FIRST_P BY col_alias_list SET ColId
+			{
+				$$ = &CTESearchClause{pos: $<p>1, Cols: $5, SeqColumn: $7}
+			}
+	| SEARCH BREADTH FIRST_P BY col_alias_list SET ColId
+			{
+				$$ = &CTESearchClause{pos: $<p>1, Cols: $5, BreadthFirst: true, SeqColumn: $7}
+			}
+
+opt_cycle_clause:
+		/* empty */ { $$ = nil }
+	| CYCLE col_alias_list SET ColId TO c_expr DEFAULT c_expr USING ColId
+			{
+				$$ = &CTECycleClause{pos: $<p>1, Cols: $2, MarkColumn: $4, MarkValue: $6, MarkDefault: $8, PathColumn: $10}
+			}
+	| CYCLE col_alias_list SET ColId USING ColId
+			{
+				$$ = &CTECycleClause{pos: $<p>1, Cols: $2, MarkColumn: $4, PathColumn: $6}
 			}
 
 cte_dml_body:
