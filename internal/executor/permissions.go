@@ -159,6 +159,17 @@ func checkLockTable(ctx *Context, tbl *catalog.Table, mode lmgr.Mode) error {
 }
 
 // relPermitted is ExecCheckOneRelPerms.
+// relationACLStored reports whether a GRANT or REVOKE gave the relation an
+// ACL of its own; a system view's initdb grant to PUBLIC no longer applies
+// then (M0110-0001s).
+func relationACLStored(im *catalog.InMemory, tbl *catalog.Table) bool {
+	if tbl.OID == 0 {
+		return false
+	}
+	_, ok := im.ObjectACL(catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
+	return ok
+}
+
 func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok || !p.RoleSet && ctx.NonSuperuserRole == "" {
@@ -187,7 +198,7 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	if rights == ^uint64(0) {
 		return true
 	}
-	if p.Table.Virtual && p.Table.View == nil && !p.Table.IsSequence && !p.Insert && !p.Update && !p.Delete && !isPublicRevokedCatalog(p.Table) {
+	if p.Table.Virtual && p.Table.View == nil && !p.Table.IsSequence && !p.Insert && !p.Update && !p.Delete && !isPublicRevokedCatalog(p.Table) && !relationACLStored(im, p.Table) {
 		return true // a system view, which initdb lets everyone read
 	}
 	var obj aclObject

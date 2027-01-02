@@ -3,6 +3,7 @@ package initdb
 import (
 	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
@@ -144,12 +145,20 @@ func reloadACLColumn(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus
 			r := aclRow{oid: uint32(d[0].Int)}
 			// Of what every database has, only schemas, built-in functions
 			// and languages have their GRANTs written (M0150-0012, -0012a).
-			known := r.oid >= catalog.FirstUserOID || c.name == "pg_namespace" || c.name == "pg_proc" || c.name == "pg_language"
+			// A system relation's row keeps initdb's relacl until a GRANT
+			// or REVOKE changes it (M0110-0001s).
+			systemRel := c.relOID == catalog.RelationRelationId && r.oid < catalog.FirstUserOID
+			known := r.oid >= catalog.FirstUserOID || systemRel || c.name == "pg_namespace" || c.name == "pg_proc" || c.name == "pg_language"
 			if !known || executor.ACLColumnIsNull(d[aclCol]) {
 				return nil, false, errSkipBuiltinRow
 			}
 			var err error
 			r.items, err = executor.DecodeACLItems(d[aclCol].BytesValue())
+			if err == nil && systemRel {
+				if initdb, ok := catalog.InitdbRelationACL(r.oid); ok && slices.Equal(initdb, r.items) {
+					return nil, false, errSkipBuiltinRow
+				}
+			}
 			return r, false, err
 		})
 	if err != nil {

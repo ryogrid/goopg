@@ -9697,7 +9697,15 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 	}
 	for _, r := range seedPgClassRows {
 		if !have[r[0]] {
-			out = append(out, append([]string(nil), r...))
+			row := append([]string(nil), r...)
+			// A GRANT or REVOKE on a catalog goopg serves only from its
+			// captured row changes that row's relacl (M0110-0001s).
+			if oid, err := strconv.ParseUint(r[0], 10, 32); err == nil {
+				if acl := c.objectACLTextLocked(ObjectACLKey(dbOid, uint32(oid))); acl != "" {
+					row[31] = acl
+				}
+			}
+			out = append(out, row)
 		}
 	}
 	// A system relation REINDEX moved to a new file (M0095-0004n2e1).

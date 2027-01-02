@@ -82,7 +82,9 @@ func relationACLObject(im *catalog.InMemory, tbl *catalog.Table, relOID uint32) 
 		if catalog.IsSystemCatalog(tbl) {
 			obj.superuserOnly = "awdD"
 		}
-		if tbl.Name == "pg_settings" {
+		if obj.stored {
+			// A GRANT or REVOKE replaced initdb's ACL (M0110-0001s).
+		} else if tbl.Name == "pg_settings" {
 			obj.implied[0] = "rw"
 		} else if !isPublicRevokedCatalog(tbl) {
 			obj.implied[0] = "r"

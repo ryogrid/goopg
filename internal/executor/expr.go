@@ -17321,11 +17321,13 @@ func aclPrivString(mask int) string {
 	return b.String()
 }
 
-// aclRoleNameForOID resolves a role OID to the name aclitemout would print.
-// goopg has the single bootstrap superuser "postgres" (OID 10,
-// BOOTSTRAP_SUPERUSERID); any other OID falls back to its numeric form, which
-// is what PostgreSQL emits for a since-dropped role.
-func aclRoleNameForOID(oid int64) string {
+// aclRoleNameForOID resolves a role OID to the name aclitemout would print
+// (putid quoting included); an OID naming no role falls back to its numeric
+// form, which is what PostgreSQL emits for a since-dropped role.
+func aclRoleNameForOID(ctx *Context, oid int64) string {
+	if n := roleNameForACL(ctx, uint32(oid)); n != "" {
+		return aclPutid(n)
+	}
 	if oid == 10 {
 		return "postgres"
 	}
@@ -17398,7 +17400,7 @@ func evalAclDefault(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, 
 			Message: fmt.Sprintf("unrecognized object type abbreviation: %c", objtype[0])}
 	}
 
-	ownerName := aclRoleNameForOID(ownerArg.Int)
+	ownerName := aclRoleNameForOID(ctx, ownerArg.Int)
 	var items []string
 	if worldDefault != 0 {
 		items = append(items, "="+aclPrivString(worldDefault)+"/"+ownerName)

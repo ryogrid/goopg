@@ -121,6 +121,12 @@ func (t aclTarget) items(ctx *Context, im *catalog.InMemory) []aclItem {
 	if items, ok := im.ObjectACL(t.key(ctx)); ok {
 		return items
 	}
+	// A system relation's ACL is initdb's until a GRANT or REVOKE stores one.
+	if t.table != nil && t.obj.OID < catalog.FirstUserOID {
+		if items, ok := catalog.InitdbRelationACL(t.obj.OID); ok {
+			return items
+		}
+	}
 	return aclDefault(t.owner, aclitem.MustMode(t.allowed), aclitem.MustMode(t.worldPrivs))
 }
 

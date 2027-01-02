@@ -227,6 +227,25 @@ var initdbACLs = sync.OnceValue(func() map[uint32][]ACLItem {
 	return out
 })
 
+// InitdbRelationACL is the relacl that PG 18.3's initdb leaves on a system
+// relation (its pg_init_privs row); ok is false for a relation initdb does
+// not list there. The ACL store does not hold these: a relation's stored ACL
+// is one a GRANT or REVOKE made (relationACLObject). M0110-0001s.
+func InitdbRelationACL(oid uint32) ([]ACLItem, bool) {
+	items, ok := initdbRelationACLs()[oid]
+	return items, ok
+}
+
+var initdbRelationACLs = sync.OnceValue(func() map[uint32][]ACLItem {
+	out := map[uint32][]ACLItem{}
+	for _, r := range PGInitdbInitPrivs {
+		if r.ClassOID == RelationRelationId && r.ObjSubID == 0 {
+			out[r.ObjOID] = parseInitdbACL(r.InitPrivs)
+		}
+	}
+	return out
+})
+
 // parseInitdbACL reads the generated form, in which B is the bootstrap
 // superuser and other roles are predefined ones.
 func parseInitdbACL(text string) []ACLItem {

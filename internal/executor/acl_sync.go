@@ -43,10 +43,13 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 	switch obj.Kind {
 	case ACLRelation:
+		if obj.OID < catalog.FirstUserOID {
+			// A system relation's row is initdb's; only its relacl changes.
+			return resyncCatalogClassACL(ctx, im, obj.OID)
+		}
 		tbl, ok := im.LookupTableByOID(obj.OID, dbOid)
-		// A system relation's row is initdb's, and a temporary one's goes
-		// away with its session.
-		if !ok || obj.OID < catalog.FirstUserOID || tbl.Temp {
+		// A temporary relation's row goes away with its session.
+		if !ok || tbl.Temp {
 			return nil
 		}
 		return resyncTableClassHeapRowForIndexSet(ctx, tbl)
