@@ -17005,6 +17005,12 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 	// DU-002 (M0119-0004): fixes pg_dump output ordering for inherited
 	// tables when a per-database-namespace catalog is in use.
 	for _, t := range c.ns(dbOid).tables {
+		// A partition depends AUTO on its parent (StoreCatalogInheritance1,
+		// child_is_partition), so pg_dump creates the parent first
+		// (M0110-0001w).
+		if t.PartitionParentOID != 0 && !slices.Contains(t.InheritsParentOIDs, t.PartitionParentOID) {
+			rows = append(rows, []string{"1259", strconv.Itoa(int(t.OID)), "0", "1259", strconv.Itoa(int(t.PartitionParentOID)), "0", "a"})
+		}
 		if len(t.InheritsParentOIDs) == 0 {
 			continue
 		}

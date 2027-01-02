@@ -2559,6 +2559,7 @@ type CreateMatViewStmt struct {
 	WithNoData    bool
 	IfNotExists   bool
 	ColumnAliases []string // optional (col1, col2, ...) after the name
+	AccessMethod  string   // USING am; "" = default_table_access_method (M0110-0001w)
 	// RawDef is the raw SQL text of the matview body (everything after `AS`,
 	// before any `WITH [NO] DATA`), captured verbatim so pg_get_viewdef can
 	// echo it for pg_dump (which dumps a matview's body via createViewAsClause,

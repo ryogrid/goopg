@@ -446,8 +446,8 @@ of_element:
 /* Trailing clauses legacy accepts on CREATE TABLE. USING <am> and WITHOUT
    OIDS are parsed and DROPPED there (no AST field); TABLESPACE is kept. */
 opt_table_am:
-		/* empty */   { _ = 0 }
-	| USING ColId     { _ = 0 }
+		/* empty */   { $$ = "" }
+	| USING ColId     { $$ = $2 }
 
 opt_tablespace:
 		/* empty */         { $$ = "" }
@@ -1770,7 +1770,7 @@ drop_view_stmt:
 			}
 
 /* create_matview_stmt — P5 v0: CREATE MATERIALIZED VIEW [IF NOT EXISTS] qn
-   [(aliases)] AS select [WITH [NO] DATA]. USING/WITH (opts)/TABLESPACE
+   [(aliases)] [USING am] AS select [WITH [NO] DATA]. WITH (opts)/TABLESPACE
    deferred (legacy fallback covers them via the modifier-fallback rule). */
 create_matview_stmt:
 		CREATE MATERIALIZED VIEW opt_if_not_exists qualified_name opt_name_list_p opt_table_am AS { yylex.(*lexerState).markSpanStart() } SelectStmt opt_with_data
@@ -1781,6 +1781,7 @@ create_matview_stmt:
 				cv.IfNotExists = $4
 				cv.RawDef = yylex.(*lexerState).spanTextUpTo(yylex.(*lexerState).spanEnd())
 				cv.WithNoData = $11
+				cv.AccessMethod = $7
 				$$ = cv
 			}
 

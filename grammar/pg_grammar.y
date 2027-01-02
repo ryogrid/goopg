@@ -163,7 +163,7 @@
 %type <b>	opt_fk_match opt_enforced opt_gen_storage
 %type <strs>	opt_view_with
 %type <ctt>	ct_tail_list ct_tail_item
-%type <str>	opt_tablespace opt_idx_tablespace check_body opt_ins_alias
+%type <str>	opt_tablespace opt_idx_tablespace check_body opt_ins_alias opt_table_am
 %type <node>	func_arg_expr func_arg_list opt_func_arg_list
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list

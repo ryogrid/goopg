@@ -20636,11 +20636,18 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	} else if ok {
 		s.RawDef, s.Query = text, q
 	}
+	// A matview has a table access method: USING, else
+	// default_table_access_method (create_ctas_internal). M0110-0001w.
+	amOID, err := createTableAccessMethod(o.ctx, s.Pos(), s.AccessMethod, false, nil)
+	if err != nil {
+		return err
+	}
 	tbl, err := o.ctx.Catalog.CreateTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 	}
 	tbl.IsMatView = true
+	tbl.AccessMethodOID = amOID
 	tbl.IsPopulated = !s.WithNoData
 	tbl.Owner = o.currentDDLOwnerOID()
 	if temp {
