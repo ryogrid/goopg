@@ -20391,18 +20391,22 @@ func (c *InMemory) SetAmProcMemberProc(oid, newProcOID uint32) bool {
 // engine's own key encoding, not a catalog-resolved function.
 // M0119-0006 (005_opclass_damage).
 func (c *InMemory) LookupOpClassSupportProcOID(opClassName string, methodOID, procNum, dbOid uint32) (uint32, bool) {
-	var classOID uint32
+	var class *UserOperatorClass
 	for _, uoc := range c.ListUserOperatorClasses() {
 		if NamespaceDBOid(uoc.DBOid) == NamespaceDBOid(dbOid) && uoc.Method == methodOID && uoc.Name == opClassName {
-			classOID = uoc.OID
+			class = uoc
 			break
 		}
 	}
-	if classOID == 0 {
+	if class == nil {
 		return 0, false
 	}
+	// get_opfamily_proc(opcfamily, opcintype, opcintype, procNum): a
+	// support function is a member of the family (optional ones are not tied
+	// to the class, btadjustmembers / hashadjustmembers). M0110-0001t.
 	for _, m := range c.ListAmProcMembers() {
-		if m.ClassOID == classOID && m.ProcNum == procNum && m.ProcOID != 0 {
+		if m.FamilyOID == class.FamilyOID && m.LeftType == class.InTypeOID && m.RightType == class.InTypeOID &&
+			m.ProcNum == procNum && m.ProcOID != 0 && NamespaceDBOid(m.DBOid) == NamespaceDBOid(dbOid) {
 			return m.ProcOID, true
 		}
 	}

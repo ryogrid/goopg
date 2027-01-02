@@ -50,3 +50,10 @@ func BuiltinProcOIDsByName(name string) []uint32 {
 	})
 	return builtinProcOIDs[name]
 }
+
+// BuiltinProcArgTypeNames is the proargtypes typnames of the pg_catalog
+// function oid; ok is false for an OID that is not one. M0110-0001t.
+func BuiltinProcArgTypeNames(oid uint32) ([]string, bool) {
+	args, ok := pgProcArgTypeNamesByOID[oid]
+	return args, ok
+}

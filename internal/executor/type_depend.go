@@ -58,6 +58,10 @@ func typeDependRows(ctx *Context) (out [][]string) {
 	for _, r := range im.ListRangeTypes() {
 		if catalog.NamespaceDBOid(r.DBOid) == db {
 			add(typ(r.OID), typ(r.SubtypeOID), 'n')
+			// RangeCreate: the subtype's operator class and collation
+			// (M0110-0001t: pg_dump puts a user opclass before the range).
+			add(typ(r.OID), dependObject{class: pgOpclassRelOID, oid: r.OpclassOID}, 'n')
+			add(typ(r.OID), dependObject{class: 3456 /* pg_collation */, oid: r.CollationOID}, 'n')
 			add(typ(r.OID), proc(r.SubtypeDiffOID), 'n')
 			add(typ(r.ArrayOID), typ(r.OID), 'i')
 			add(typ(r.MultirangeOID), typ(r.OID), 'i')

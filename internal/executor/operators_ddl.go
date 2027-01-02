@@ -23968,9 +23968,12 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			opSchema = schema
 		}
 		if m.IsFunction {
-			procOID, leftOID, rightOID, ok := resolveOpClassFunction(o.ctx, methodOID, opSchema, m)
+			procOID, leftOID, rightOID, ok := resolveOpClassFunction(o.ctx, methodOID, opSchema, m, opClassInputType(im, classOID))
 			if !ok {
 				continue
+			}
+			if leftOID == 0 && rightOID == 0 && isAdd && defaultRuleSupportProc(methodOID, m.Number) {
+				return &ExecError{Code: "42P17", Pos: pos, Message: "associated data types must be specified for index support function"}
 			}
 			if isAdd {
 				if catalog.BuiltinAmProcMember(famOID, leftOID, rightOID, uint32(m.Number)) {
@@ -23985,7 +23988,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 					}
 				}
 			}
-			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID, dbOid)
+			pm := im.RegisterAmProcMember(famOID, adjustMemberClass(im, methodOID, famOID, classOID, true, m.Number, leftOID, rightOID), leftOID, rightOID, uint32(m.Number), procOID, methodOID, dbOid)
 			// B2.2 slice 5: the member journals as a real pg_amproc heap row
 			// + its 2655 entry (kind 90 retired) — covers both a CREATE
 			// OPERATOR CLASS ... AS list FUNCTION entry and an ALTER
@@ -24037,7 +24040,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			}
 			sortFamilyOID = fam.OID
 		}
-		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID, dbOid)
+		opm := im.RegisterAmOpMember(famOID, adjustMemberClass(im, methodOID, famOID, classOID, false, m.Number, leftOID, rightOID), leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID, dbOid)
 		// DU-002 restart-persistence follow-up (M0119-0004/M0110-0001,
 		// closing the loop #65/#66 ledger row's "still open" item (1)):
 		// covers both a CREATE OPERATOR CLASS ... AS list OPERATOR entry
@@ -24107,12 +24110,51 @@ func builtinOpClassOperator(name string, left, right uint32) (operOID, leftOID, 
 	return 0, 0, 0, false
 }
 
+// opClassInputType is the opcintype of a user operator class, 0 for none.
+func opClassInputType(im *catalog.InMemory, classOID uint32) uint32 {
+	if classOID == 0 {
+		return 0
+	}
+	for _, c := range im.ListUserOperatorClasses() {
+		if c.OID == classOID {
+			return c.InTypeOID
+		}
+	}
+	return 0
+}
+
+// adjustMemberClass is btadjustmembers / hashadjustmembers: the operator class
+// a btree or hash family member belongs to, 0 when it is a "loose" family
+// member. Optional support functions and cross-type members are always loose;
+// another member is tied to the family's operator class for its type, or
+// loose when there is none. Other access methods keep the class given.
+// M0110-0001t.
+func adjustMemberClass(im *catalog.InMemory, methodOID, famOID, classOID uint32, isFunc bool, number int, left, right uint32) uint32 {
+	if methodOID != catalog.AccessMethodOIDByName("btree") && methodOID != catalog.AccessMethodOIDByName("hash") {
+		return classOID
+	}
+	if isFunc && number != 1 || left != right { // BTORDER_PROC, HASHSTANDARD_PROC
+		return 0
+	}
+	if classOID != 0 && opClassInputType(im, classOID) == left {
+		return classOID
+	}
+	for _, c := range im.ListUserOperatorClasses() { // opclass_for_family_datatype
+		if c.Method == methodOID && c.FamilyOID == famOID && c.InTypeOID == left {
+			return c.OID
+		}
+	}
+	return 0
+}
+
 // resolveOpClassFunction finds the function of a FUNCTION entry and the types it
-// is recorded for: those of the entry, else what assignProcTypes takes, which are
-// the arguments of a btree comparison function and otherwise the first argument.
-// User routines are tried first, then the hand-curated built-in set. An entry
-// without argument types takes the oldest function of that name.
-func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
+// is recorded for: those of the entry, else what assignProcTypes takes — the
+// arguments of a btree comparison or in_range function or of a hash function,
+// otherwise the operator class's input type (typeOID, 0 in ALTER OPERATOR
+// FAMILY, which then needs the types). User routines are tried first, then
+// the built-in functions. An entry without argument types takes the oldest
+// function of that name.
+func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m parser.OpClassMember, typeOID uint32) (procOID, leftOID, rightOID uint32, ok bool) {
 	candidates := routineRegistry(ctx).LookupByName(parser.ObjectName{Schema: schema, Name: m.Name}, ctx.CurrentDatabaseOid)
 	var chosen *catalog.Routine
 	for _, r := range candidates {
@@ -24131,6 +24173,8 @@ func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m par
 		for _, t := range chosen.ArgTypes {
 			args = append(args, t.Name)
 		}
+	} else if oid, bargs, found := builtinOpClassFunction(ctx, m); found {
+		procOID, args = oid, bargs
 	} else if bp, found := catalog.LookupBuiltinProc(m.Name); found {
 		procOID, args = bp.OID, bp.ArgTypes
 	} else {
@@ -24140,13 +24184,63 @@ func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m par
 	if left != "" && right == "" {
 		right = left // processTypesSpec
 	}
-	if left == "" && len(args) > 0 {
-		left, right = args[0], args[0]
-		if methodOID == catalog.AccessMethodOIDByName("btree") && m.Number == 1 && len(args) > 1 {
-			right = args[1]
-		}
+	if left != "" {
+		return procOID, operandTypeOID(ctx, left), operandTypeOID(ctx, right), true
 	}
-	return procOID, operandTypeOID(ctx, left), operandTypeOID(ctx, right), true
+	arg := func(i int) uint32 {
+		if i >= len(args) { // a wrong signature, which PG rejects
+			i = 0
+		}
+		if i < len(args) {
+			return operandTypeOID(ctx, args[i])
+		}
+		return 0
+	}
+	switch {
+	case methodOID == catalog.AccessMethodOIDByName("btree") && m.Number == 1: // BTORDER_PROC
+		return procOID, arg(0), arg(1), true
+	case methodOID == catalog.AccessMethodOIDByName("btree") && m.Number == 3: // BTINRANGE_PROC
+		return procOID, arg(0), arg(2), true
+	case methodOID == catalog.AccessMethodOIDByName("hash") && (m.Number == 1 || m.Number == 2):
+		return procOID, arg(0), arg(0), true
+	case defaultRuleSupportProc(methodOID, m.Number) || typeOID != 0:
+		return procOID, typeOID, typeOID, true // "the default rule"
+	}
+	// goopg's older rule for the other access methods in ALTER OPERATOR
+	// FAMILY, where PG would ask for the types.
+	return procOID, arg(0), arg(0), true
+}
+
+// defaultRuleSupportProc reports whether assignProcTypes takes a btree or
+// hash support function's types from the operator class (its "default
+// rule"): a valid function number whose types are not the function's own.
+// goopg does not check the numbers and signatures PG checks first.
+func defaultRuleSupportProc(methodOID uint32, number int) bool {
+	switch methodOID {
+	case catalog.AccessMethodOIDByName("btree"):
+		return number == 2 || number >= 4 && number <= 6
+	case catalog.AccessMethodOIDByName("hash"):
+		return number == 3
+	}
+	return false
+}
+
+// builtinOpClassFunction finds a pg_catalog function by name and, when the
+// entry gives them, argument types (LookupFuncWithArgs), the oldest first.
+func builtinOpClassFunction(ctx *Context, m parser.OpClassMember) (uint32, []string, bool) {
+	for _, oid := range catalog.BuiltinProcOIDsByName(strings.ToLower(m.Name)) {
+		args, ok := catalog.BuiltinProcArgTypeNames(oid)
+		if !ok {
+			continue
+		}
+		if m.ArgTypes != nil && !slices.EqualFunc(args, m.ArgTypes, func(a, b string) bool {
+			return operandTypeOID(ctx, a) == operandTypeOID(ctx, b)
+		}) {
+			continue
+		}
+		return oid, args, true
+	}
+	return 0, nil, false
 }
 
 // opFamilyMember is a member of an operator family in a message.

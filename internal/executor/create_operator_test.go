@@ -810,19 +810,23 @@ func TestCreateOperatorClassMembersResolveBuiltinOperators(t *testing.T) {
 		}
 	}
 
-	// Only FUNCTION 1 (btint8cmp) resolves — FUNCTION 2/4 name builtins not
-	// in the curated set, so they're silently dropped (matching real PG's
-	// own dump output for this exact fixture, see doc comment above).
+	// All three FUNCTION entries resolve, as in PG: btint8cmp for (bigint,
+	// bigint) from its arguments, btint8sortsupport / btequalimage for the
+	// class's input type (assignProcTypes' default rule). pg_dump lists only
+	// FUNCTION 1 under the class because btadjustmembers makes 2 and 4 loose
+	// family members (M0110-0001t).
 	amprocRows := pgAmprocVirtualRows(t, im)
-	if len(amprocRows) != 1 {
-		t.Fatalf("pg_amproc VirtualRows = %d rows, want 1 (FUNCTION 1 only): %v", len(amprocRows), amprocRows)
+	if len(amprocRows) != 3 {
+		t.Fatalf("pg_amproc VirtualRows = %d rows, want 3: %v", len(amprocRows), amprocRows)
 	}
-	amproc := amprocRows[0]
-	if amproc[4] != "1" {
-		t.Errorf("amprocnum = %q, want 1", amproc[4])
-	}
-	if amproc[5] != "842" { // btint8cmp's curated builtin OID
-		t.Errorf("amproc = %q, want 842 (btint8cmp)", amproc[5])
+	wantProc := map[string]string{"1": "842", "2": "3131", "4": "5051"} // btint8cmp, btint8sortsupport, btequalimage
+	for _, amproc := range amprocRows {
+		if amproc[2] != "20" || amproc[3] != "20" {
+			t.Errorf("amproclefttype/amprocrighttype = %q/%q, want 20/20: %v", amproc[2], amproc[3], amproc)
+		}
+		if amproc[5] != wantProc[amproc[4]] {
+			t.Errorf("amproc for amprocnum %s = %q, want %q", amproc[4], amproc[5], wantProc[amproc[4]])
+		}
 	}
 
 	// regoperator rendering (dumpOpclass's amopopr::pg_catalog.regoperator
