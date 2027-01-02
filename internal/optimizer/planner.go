@@ -8195,6 +8195,11 @@ func foldPgTypeof(pos int, cat catalog.Catalog, arg Expr) *FuncCall {
 	}
 	if findFirstNestedSRF(arg) != nil {
 		args = append(args, arg)
+	} else if hasDomainCoercion(arg) {
+		// pg_typeof evaluates its argument: a value that fails its domain's
+		// constraints raises even though only the type is returned. The
+		// third argument asks the executor to evaluate the second. M0150-0161.
+		args = append(args, arg, &BooleanConst{pos: pos, Value: true})
 	}
 	return &FuncCall{pos: pos, Name: "pg_typeof", Args: args}
 }

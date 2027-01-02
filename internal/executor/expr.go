@@ -16366,6 +16366,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return Datum{Kind: KindInt, Int: int64(cnt)}, nil
 	case "pg_typeof":
+		if len(x.Args) == 3 {
+			// foldPgTypeof kept an argument with a domain cast: evaluate it
+			// for the domain's constraints, return the folded type. M0150-0161.
+			if _, err := evalExprSlot(x.Args[1], slot, ctx); err != nil {
+				return NullDatum, err
+			}
+			x = &optimizer.FuncCall{Name: x.Name, Args: x.Args[:2]}
+		}
 		if len(x.Args) == 2 {
 			// Folded with a set-returning argument kept for its row count
 			// (foldPgTypeof); only the type name is read.

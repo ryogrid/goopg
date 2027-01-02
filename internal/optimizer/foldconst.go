@@ -117,7 +117,7 @@ func (f *folder) fold(e Expr) Expr {
 	case *IsNullExpr:
 		operand := f.fold(x.Operand)
 		isNull, ok := constantNullness(operand)
-		if !ok { // '{a}'::text[] has no node of a literal
+		if !ok && !hasDomainCoercion(operand) { // '{a}'::text[] has no node of a literal
 			isNull, ok = isConstForm(operand)
 		}
 		if ok && (isNull || f.cat == nil || !isRecordExpr(f.cat, operand)) {
@@ -1450,6 +1450,11 @@ func tryFoldFuncCall(x *FuncCall) Expr {
 // NULL. A typed NULL (`NULL::int`, a CastExpr over NullConst) is a NULL
 // Const in PG too; a ParamRef is not a constant at plan time.
 func constantNullness(e Expr) (isNull, ok bool) {
+	// eval_const_expressions never folds a CoerceToDomain with constraints:
+	// the value's CHECK / NOT NULL must still run (M0150-0161).
+	if hasDomainCoercion(e) {
+		return false, false
+	}
 	if isNullConstExpr(e) {
 		return true, true
 	}
@@ -1675,3 +1680,15 @@ func simplifyBooleanEquality(pos int, op parser.OpCode, l, r Expr) Expr {
 	return &UnaryOp{pos: pos, Op: parser.OpNot, Operand: col}
 }
 
+
+// hasDomainCoercion reports a cast to a domain anywhere in e (CastExpr with
+// DomainBase set): its value must be computed for the domain's constraints.
+func hasDomainCoercion(e Expr) bool {
+	found := false
+	walkExprTree(e, func(x Expr) {
+		if c, ok := x.(*CastExpr); ok && c.DomainBase != "" {
+			found = true
+		}
+	})
+	return found
+}
