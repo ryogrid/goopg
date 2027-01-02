@@ -201,6 +201,9 @@ func (o *valuesOp) Open(ctx *Context) error {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, fetchStatioSequencesRows(ctx, catalog.StatScopeSys))
 		} else if tbl.Name == "pg_statio_user_sequences" && ctx != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, fetchStatioSequencesRows(ctx, catalog.StatScopeUser))
+		} else if tbl.Name == "pg_statistic" && tbl.Schema == "pg_catalog" && ctx != nil {
+			// The live rows of the database's pg_statistic heap. M0150-0142.
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, pgStatisticViewRows(ctx))
 		} else if tbl.Name == "pg_stats" && ctx != nil {
 			// pg_stats projects the connecting database's own per-column ANALYZE
 			// statistics (pg_statistic), which the static DefaultDBOid VirtualRows

@@ -11369,6 +11369,18 @@ func (c *InMemory) registerSystemTables() {
 	pgStats.rowsFor = func(c *InMemory) [][]string { return c.PGStatsRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_stats"] = pgStats
 
+	// pg_statistic (OID 2619): the catalog ANALYZE writes (pg_statistic.h).
+	// Its rows are the live tuples of the database's pg_statistic heap, which
+	// the executor reads (pgStatisticViewRows); goopg registered only the heap,
+	// so the relation did not exist for queries. SELECT is revoked from PUBLIC
+	// as in PG (publicRevokedCatalogNames). M0150-0142.
+	pgStatistic := &Table{
+		Schema: "pg_catalog", Name: "pg_statistic", Virtual: true, OID: StatisticRelationId,
+		Columns: PGStatisticColumns(),
+	}
+	pgStatistic.rowsFor = func(c *InMemory) [][]string { return nil }
+	c.ns(DefaultDBOid).tables["pg_catalog.pg_statistic"] = pgStatistic
+
 	// pg_stat_progress_* — the command-progress reporting family (VACUUM,
 	// ANALYZE, CLUSTER, CREATE INDEX, BASEBACKUP, COPY). Upstream each view is a
 	// projection over pg_stat_get_progress_info('<CMD>'), which returns exactly
@@ -25375,4 +25387,29 @@ func (c *InMemory) RegisterClonedIndex(idx *Index, dbOid uint32) error {
 type AggregateTypes struct {
 	State, MovingState uint32
 	Args               []uint32
+}
+
+// PGStatisticColumns are pg_statistic's 31 columns (pg_statistic.h), in the
+// order of the heap rows.
+func PGStatisticColumns() []Column {
+	cols := []Column{
+		{Name: "starelid", Type: Type{Name: "oid"}},
+		{Name: "staattnum", Type: Type{Name: "int2"}},
+		{Name: "stainherit", Type: Type{Name: "bool"}},
+		{Name: "stanullfrac", Type: Type{Name: "float4"}},
+		{Name: "stawidth", Type: Type{Name: "int4"}},
+		{Name: "stadistinct", Type: Type{Name: "float4"}},
+	}
+	for _, group := range []struct{ prefix, typ string }{
+		{"stakind", "int2"}, {"staop", "oid"}, {"stacoll", "oid"}, {"stanumbers", "float4[]"}, {"stavalues", "anyarray"},
+	} {
+		for i := 1; i <= 5; i++ {
+			cols = append(cols, Column{Name: group.prefix + strconv.Itoa(i), Type: Type{Name: group.typ}})
+		}
+	}
+	for i := range cols {
+		cols[i].Ordinal = i
+		cols[i].NotNull = i < 21 // every column before stanumbers1
+	}
+	return cols
 }
