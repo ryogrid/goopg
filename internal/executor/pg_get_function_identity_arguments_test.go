@@ -347,14 +347,14 @@ func TestPgGetFunctionResultQuotedCharRendersQuoted(t *testing.T) {
 		wantType string // canonical type name the RETURN type must render as
 		other    string // the mutually-exclusive spelling that must NOT appear
 	}{
-		{"g_qchar_ret", `CREATE FUNCTION g_qchar_ret() RETURNS "char" LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDChar, `"char"`, "character"},
-		{"g_bpchar_ret", `CREATE FUNCTION g_bpchar_ret() RETURNS char LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDBpChar, "character", `"char"`},
+		{"g_qchar_ret", `CREATE FUNCTION g_qchar_ret() RETURNS "char" LANGUAGE sql AS $$ SELECT NULL::"char" $$`, catalog.OIDChar, `"char"`, "character"},
+		{"g_bpchar_ret", `CREATE FUNCTION g_bpchar_ret() RETURNS char LANGUAGE sql AS $$ SELECT NULL::char $$`, catalog.OIDBpChar, "character", `"char"`},
 		{"g_int_ret", `CREATE FUNCTION g_int_ret() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$`, 0, "integer", `"char"`},
 		// Row 1364: array RETURN forms capture the ARRAY OIDs (1002/1014) and
 		// pg_get_function_result / pg_get_functiondef must render the canonical
 		// spelling (`"char"[]` vs `character[]`).
-		{"g_qcarr_ret", `CREATE FUNCTION g_qcarr_ret() RETURNS "char"[] LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDArrayChar, `"char"[]`, "character[]"},
-		{"g_bcarr_ret", `CREATE FUNCTION g_bcarr_ret() RETURNS char[] LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDArrayBpChar, "character[]", `"char"[]`},
+		{"g_qcarr_ret", `CREATE FUNCTION g_qcarr_ret() RETURNS "char"[] LANGUAGE sql AS $$ SELECT NULL::"char"[] $$`, catalog.OIDArrayChar, `"char"[]`, "character[]"},
+		{"g_bcarr_ret", `CREATE FUNCTION g_bcarr_ret() RETURNS char[] LANGUAGE sql AS $$ SELECT NULL::char[] $$`, catalog.OIDArrayBpChar, "character[]", `"char"[]`},
 	}
 	for _, tc := range cases {
 		if err := runDDL(t, ctx, tc.ddl); err != nil {

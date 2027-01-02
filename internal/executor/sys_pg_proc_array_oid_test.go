@@ -29,8 +29,8 @@ func TestBuildPGProcRowArrayOIDs(t *testing.T) {
 		wantArgOID uint32
 		wantRetOID uint32
 	}{
-		{"g_iarr", `CREATE FUNCTION g_iarr(int4[]) RETURNS int4[] LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDArrayInt4, catalog.OIDArrayInt4},
-		{"g_darr", `CREATE FUNCTION g_darr(date[]) RETURNS date[] LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDArrayDate, catalog.OIDArrayDate},
+		{"g_iarr", `CREATE FUNCTION g_iarr(int4[]) RETURNS int4[] LANGUAGE sql AS $$ SELECT NULL::int4[] $$`, catalog.OIDArrayInt4, catalog.OIDArrayInt4},
+		{"g_darr", `CREATE FUNCTION g_darr(date[]) RETURNS date[] LANGUAGE sql AS $$ SELECT NULL::date[] $$`, catalog.OIDArrayDate, catalog.OIDArrayDate},
 	}
 	for _, tc := range cases {
 		if err := runDDL(t, ctx, tc.ddl); err != nil {

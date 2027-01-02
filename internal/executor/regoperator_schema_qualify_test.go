@@ -423,8 +423,8 @@ func TestCreateFunctionCapturesCharArrayArgOID(t *testing.T) {
 		wantArgOID uint32
 		wantRetOID uint32
 	}{
-		{"g_carr", `CREATE FUNCTION g_carr("char"[]) RETURNS "char"[] LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDArrayChar, catalog.OIDArrayChar},
-		{"g_bcarr", `CREATE FUNCTION g_bcarr(char[]) RETURNS char[] LANGUAGE sql AS $$ SELECT 1 $$`, catalog.OIDArrayBpChar, catalog.OIDArrayBpChar},
+		{"g_carr", `CREATE FUNCTION g_carr("char"[]) RETURNS "char"[] LANGUAGE sql AS $$ SELECT NULL::"char"[] $$`, catalog.OIDArrayChar, catalog.OIDArrayChar},
+		{"g_bcarr", `CREATE FUNCTION g_bcarr(char[]) RETURNS char[] LANGUAGE sql AS $$ SELECT NULL::char[] $$`, catalog.OIDArrayBpChar, catalog.OIDArrayBpChar},
 	}
 	for _, tc := range cases {
 		if err := runDDL(t, ctx, tc.ddl); err != nil {

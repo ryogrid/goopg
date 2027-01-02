@@ -17220,7 +17220,10 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	}
 	switch lang { // the language's validator
 	case "sql":
-		return checkSQLBody(o.ctx, created)
+		if err := checkSQLBody(o.ctx, created); err != nil {
+			return err
+		}
+		return o.checkSQLFunctionResultOf(s)
 	case "c":
 		return o.checkCFunction(created)
 	case "plpgsql":
