@@ -100,6 +100,14 @@ func syncTypeACL(ctx *Context, im *catalog.InMemory, oid uint32) error {
 		row = buildUserPGTypeRowForEnum(t)
 	} else if t, ok := im.LookupDomainByOID(oid); ok {
 		row = domainTypeRow(ctx, t)
+	} else if t, ok := im.LookupCompositeTypeByOID(oid); ok && t.Base != nil {
+		// A base or shell type shares the composite registry: its row is
+		// typtype 'b' / 'p', not a composite's (M0110-0001q — GRANT USAGE ON
+		// TYPE dump_test.int42 turned it into typtype 'c' with record_in).
+		if t.TempOwner != "" {
+			return nil
+		}
+		row = buildUserPGTypeRowForBase(t)
 	} else if t, ok := im.LookupCompositeTypeByOID(oid); ok {
 		row = buildUserPGTypeRowForComposite(t)
 	} else if t, ok := im.LookupRangeTypeByOID(oid); ok {
