@@ -251,6 +251,9 @@ func (o *ddlOp) changeColumnACLs(im *catalog.InMemory, t aclTarget, relation []a
 		}
 		for _, name := range cp.Columns {
 			n := columnAttNum(t.table, name)
+			if isInitdbCatalog(t.table) {
+				n = catalogColumnAttNum(o.ctx, t.table, name) // PG's attnum (M0110-0001p)
+			}
 			if n == 0 {
 				if n = systemAttNums[name]; n != 0 && relKindHasSystemAttributes(t.table) {
 					byColumn[n] |= bits
@@ -277,6 +280,12 @@ func (o *ddlOp) changeColumnACL(im *catalog.InMemory, t aclTarget, relation []ac
 	ctx := o.ctx
 	key := catalog.ColumnACLKey(t.table.DBOid, t.obj.OID, attNum)
 	col, stored := columnByAttNum(t.table, attNum)
+	if isInitdbCatalog(t.table) && attNum > 0 {
+		// The virtual table's column at that position is another one.
+		if row, _, ok := catalogAttributeRow(ctx, t.table.OID, func(r catalog.PGAttributeRow) bool { return r.AttNum == int32(attNum) }); ok {
+			col, stored = catalog.Column{Name: row[1].StringValue()}, true
+		}
+	}
 	for name, n := range systemAttNums {
 		if n == attNum {
 			col.Name, stored = name, true
@@ -304,6 +313,9 @@ func (o *ddlOp) changeColumnACL(im *catalog.InMemory, t aclTarget, relation []ac
 		im.ResetObjectACL(key)
 	default:
 		return nil
+	}
+	if isInitdbCatalog(t.table) && attNum > 0 {
+		return resyncCatalogAttrACL(ctx, im, t.table, attNum)
 	}
 	return o.resyncAttrACLHeapRow(im, t.table, col, attNum)
 }
