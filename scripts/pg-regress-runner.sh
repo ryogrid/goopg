@@ -532,13 +532,38 @@ run_test() {
     fi
 
     normalise_output < "${actual_raw}" > "${actual_norm}"
+
+    # pg_regress results_differ (pg_regress.c): compare with <case>.out and
+    # every alternative <case>_0.out .. <case>_9.out; an exact match with
+    # any of them passes, otherwise the alternative with the fewest diff
+    # lines is the one reported. M0150-0149.
+    local cand best="" best_lines=-1 cand_norm cand_lines
+    cand_norm="$(mktemp)"
+    for cand in "${exp_file}" "${REGRESS_EXP}/${name}"_{0..9}.out; do
+        [[ -f "$cand" ]] || continue
+        normalise_output < "$cand" > "${cand_norm}"
+        if cmp -s "${cand_norm}" "${actual_norm}"; then
+            best="$cand"
+            best_lines=0
+            break
+        fi
+        cand_lines="$(diff "${cand_norm}" "${actual_norm}" | wc -l)"
+        if [[ "$best_lines" -lt 0 || "$cand_lines" -lt "$best_lines" ]]; then
+            best="$cand"
+            best_lines="$cand_lines"
+        fi
+    done
+    rm -f "${cand_norm}"
+    local variant=""
+    [[ "$best" != "${REGRESS_EXP}/${name}.out" ]] && variant=", vs ${best##*/}"
+    exp_file="$best"
     normalise_output < "${exp_file}"   > "${expected_norm}"
 
     local exp_lines
     exp_lines="$(wc -l < "${expected_norm}")"
 
     if diff --unified=5 "${expected_norm}" "${actual_norm}" > "${diff_file}" 2>&1; then
-        echo "PASS  ${name}  (${exp_lines} lines, mismatch: 0/${exp_lines})"
+        echo "PASS  ${name}  (${exp_lines} lines, mismatch: 0/${exp_lines}${variant})"
         record_counts "$name" PASS 0 "${exp_lines}"
         rm -f "${actual_raw}" "${actual_norm}" "${expected_norm}" "${diff_file}"
         return 0
@@ -549,7 +574,7 @@ run_test() {
         # two-line '--- / +++' file header.
         local mismatch
         mismatch="$(tail -n +3 "${diff_file}" | grep -c '^-' || true)"
-        echo "FAIL  ${name}  (diff: ${diff_lines} lines, mismatch: ${mismatch}/${exp_lines} → ${diff_file})"
+        echo "FAIL  ${name}  (diff: ${diff_lines} lines, mismatch: ${mismatch}/${exp_lines}${variant} → ${diff_file})"
         record_counts "$name" FAIL "${mismatch}" "${exp_lines}"
         if [[ "$VERBOSE" -eq 1 ]]; then
             cat "${diff_file}"

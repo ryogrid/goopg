@@ -133,6 +133,15 @@ func RunRegressSubset(ctx context.Context, repoRoot string, cases []RegressCase,
 			results = append(results, RegressResult{Name: c.Name, SQLPath: c.SQLPath, Status: "port", Rationale: "harness subset matched expected output"})
 			continue
 		}
+		// pg_regress results_differ: an alternative <case>_N.out (N 0..9)
+		// that matches passes too; otherwise the closest one is reported.
+		// M0150-0149, the sibling of scripts/pg-regress-runner.sh.
+		if alt, ok := closestAlternative(expectedAbs, normExpected, normActual); ok {
+			results = append(results, RegressResult{Name: c.Name, SQLPath: c.SQLPath, Status: "port", Rationale: "harness subset matched expected output " + filepath.Base(alt)})
+			continue
+		} else if alt != "" {
+			normExpected = alt
+		}
 		// Write diff to /tmp for debugging when GOOPG_REGRESS_DIFF_DIR is set.
 		if dir := os.Getenv("GOOPG_REGRESS_DIFF_DIR"); dir != "" {
 			_ = os.WriteFile(fmt.Sprintf("%s/%s_expected.txt", dir, c.Name), []byte(normExpected), 0644)
@@ -142,6 +151,31 @@ func RunRegressSubset(ctx context.Context, repoRoot string, cases []RegressCase,
 		results = append(results, RegressResult{Name: c.Name, SQLPath: c.SQLPath, Status: "defer", Rationale: "output mismatch; normalization rules need extension", Differing: differingLines(normExpected, normActual)})
 	}
 	return results, nil
+}
+
+// closestAlternative looks at the alternatives <case>_0.out .. <case>_9.out
+// next to expectedAbs (pg_regress results_differ). ok reports an exact match,
+// and then the first return is the matching file; otherwise it is the
+// normalised text of the alternative closest to actual when one is closer than
+// base, or "".
+func closestAlternative(expectedAbs, base, actual string) (string, bool) {
+	stem := strings.TrimSuffix(expectedAbs, ".out")
+	best, bestN := "", differingLines(base, actual)
+	for i := 0; i <= 9; i++ {
+		path := fmt.Sprintf("%s_%d.out", stem, i)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		norm := NormalizeRegressOutput(string(b))
+		if norm == actual {
+			return path, true
+		}
+		if n := differingLines(norm, actual); n < bestN {
+			best, bestN = norm, n
+		}
+	}
+	return best, false
 }
 
 // differingLines counts the lines of a and b that the other does not have, whatever their order.
