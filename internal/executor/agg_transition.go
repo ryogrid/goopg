@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/optimizer"
@@ -232,7 +233,15 @@ func (v *varianceState) addInt32(st *sumState, x int64) {
 func (o *aggregateOp) extremum(st *sumState, value, arg *Datum, call *optimizer.AggregateCall, sign int) error {
 	if st.hasValue {
 		cmp, ok := 0, false
-		if arg.Kind == value.Kind {
+		if c := o.recordArg(call.Arg, *arg, *value); c != nil {
+			// record_larger / record_smaller compare with record_cmp, which
+			// fails on a column whose type has no ordering (M0150-0166).
+			var err error
+			if cmp, err = c.compare(*arg, *value, false); err != nil {
+				return err
+			}
+			ok = true
+		} else if arg.Kind == value.Kind {
 			cmp, ok = fastCompareDatum(arg, value)
 		}
 		if !ok {
@@ -278,4 +287,26 @@ func (o *aggregateOp) finishPlainGroup(gr *groupRuntime, plain []plainAggState) 
 		out = append(out, d)
 	}
 	return append(out, gr.passthroughVals...), nil
+}
+
+// recordArg returns the record comparer of a min / max argument when both
+// values are records, nil when they are not or the columns are not known.
+func (o *aggregateOp) recordArg(e optimizer.Expr, a, b Datum) *recordComparer {
+	if !isRecordPair(a, b) {
+		return nil
+	}
+	c, seen := o.records[e]
+	if !seen {
+		if o.records == nil {
+			o.records = map[optimizer.Expr]*recordComparer{}
+		}
+		c = newRecordComparer(o.ctx, e, e)
+		o.records[e] = c
+	}
+	return c
+}
+
+// isRecordPair reports two values in the text form of a record.
+func isRecordPair(a, b Datum) bool {
+	return a.Kind == KindString && b.Kind == KindString && strings.HasPrefix(a.StringValue(), "(") && strings.HasPrefix(b.StringValue(), "(")
 }

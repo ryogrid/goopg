@@ -285,7 +285,17 @@ func combineExtremum(ctx *Context, dst, src *aggRuntime, wantMin bool, arg optim
 		dst.value, dst.hasValue = src.value, true
 		return nil
 	}
-	cmp, err := compareValues(ctx, src.value, dst.value, 0, arg)
+	var cmp int
+	var err error
+	var c *recordComparer
+	if isRecordPair(src.value, dst.value) {
+		c = newRecordComparer(ctx, arg, arg)
+	}
+	if c != nil {
+		cmp, err = c.compare(src.value, dst.value, false) // record_cmp, as extremum (M0150-0166)
+	} else {
+		cmp, err = compareValues(ctx, src.value, dst.value, 0, arg)
+	}
 	if err != nil {
 		return err
 	}

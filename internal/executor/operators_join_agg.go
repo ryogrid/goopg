@@ -2423,6 +2423,10 @@ func (o *joinOp) BindLateralOuter(slot SlotView) {
 type aggregateOp struct {
 	sortErr error // of sortedAggInput
 
+	// records holds the record_cmp comparer of a min / max argument that is
+	// a record (nil for one that is not), built at its first comparison.
+	records map[optimizer.Expr]*recordComparer
+
 	// retainOwned is set when the aggregate borrows its input scan's rows
 	// (aggregateBorrowsScanRows): a value computed from a borrowed cell —
 	// substr over an arena-backed text — can point into the scan's page
