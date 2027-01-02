@@ -17157,6 +17157,10 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgTypes: argTypes, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
+	support, err := o.functionSupport(s.Support)
+	if err != nil {
+		return err
+	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
 	r := &catalog.Routine{
 		DBOid:          catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
@@ -17182,6 +17186,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		Parallel:        s.Parallel,
 		Cost:            s.Cost,
 		Rows:            s.Rows,
+		Support:         support,
 		SecurityDefiner: s.SecurityDefiner,
 		Owner:           o.currentDDLOwnerOID(),
 		Leakproof:       s.Leakproof,

@@ -2610,6 +2610,7 @@ type fnAttrs struct {
 	parallel        string
 	cost            string
 	rows            string
+	support         *ObjectName
 	configOps       []FunctionConfigOp
 }
 
@@ -2681,6 +2682,7 @@ func applyFnAttrs(st *CreateFunctionStmt, a *fnAttrs) *CreateFunctionStmt {
 	st.Strict, st.Volatile = a.strict, a.volatility
 	st.SecurityDefiner, st.Leakproof, st.Window = a.securityDefiner, a.leakproof, a.window
 	st.Parallel, st.Cost, st.Rows = a.parallel, a.cost, a.rows
+	st.Support = a.support
 	st.ConfigOps = a.configOps
 	return st
 }

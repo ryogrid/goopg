@@ -4486,6 +4486,7 @@ type CreateFunctionStmt struct {
 	Parallel        string // proparallel: "u"=unsafe (default), "s"=safe, "r"=restricted
 	Cost            string // procost: planner per-row cost override (COST n); "" = language default
 	Rows            string // prorows: SRF result-row estimate override (ROWS n); "" = default
+	Support         *ObjectName // prosupport: SUPPORT function name; nil = none
 	// ConfigOps records CREATE FUNCTION's `SET name {TO|=} value` / `RESET
 	// name` / `RESET ALL` clauses (real PG's FunctionSetResetClause, part of
 	// common_func_opt_item — shared with ALTER FUNCTION's identical clause

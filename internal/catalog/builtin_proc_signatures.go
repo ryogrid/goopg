@@ -57,3 +57,10 @@ func BuiltinProcArgTypeNames(oid uint32) ([]string, bool) {
 	args, ok := pgProcArgTypeNamesByOID[oid]
 	return args, ok
 }
+
+// BuiltinProcReturnTypeOID is the prorettype of the pg_catalog function oid;
+// ok is false for an OID that is not one. M0110-0001v.
+func BuiltinProcReturnTypeOID(oid uint32) (uint32, bool) {
+	t, ok := pgProcRetTypeByOID[oid]
+	return t, ok
+}

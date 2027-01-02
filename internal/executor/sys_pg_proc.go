@@ -362,7 +362,7 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		NewIntDatum(cost),                                                  // 6  procost
 		NewIntDatum(rows),                                                  // 7  prorows
 		NewIntDatum(int64(RoutineVariadicOID(cat, r))),                     // 8  provariadic
-		NewIntDatum(0),                                                     // 9  prosupport
+		NewIntDatum(int64(r.Support)),                                      // 9  prosupport
 		NewStringDatum(kind),                                               // 10 prokind
 		NewBoolDatum(r.SecurityDefiner),                                    // 11 prosecdef
 		NewBoolDatum(r.Leakproof),                                          // 12 proleakproof

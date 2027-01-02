@@ -22920,7 +22920,8 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line ../../tmp/goopg_grammar.y:7886
 		{
-			yyVAL.node = func(a *fnAttrs) {}
+			n := objectNameFromQn(yyDollar[2].qn)
+			yyVAL.node = func(a *fnAttrs) { a.support = &n }
 		}
 	case 2415:
 		yyDollar = yyS[yypt-3 : yypt+1]

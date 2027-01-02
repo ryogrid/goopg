@@ -88,6 +88,7 @@ type Routine struct {
 	Parallel        string // proparallel: "u"=unsafe (default), "s"=safe, "r"=restricted
 	Cost            string // procost: COST n override; "" = language default (1 internal/C, else 100)
 	Rows            string // prorows: ROWS n override for SRFs; "" = default (1000 for SRF, 0 otherwise)
+	Support         uint32 `json:",omitempty"` // prosupport: the SUPPORT function's OID; 0 = none (M0110-0001v)
 	SecurityDefiner bool   // SECURITY DEFINER
 	Leakproof       bool   // LEAKPROOF
 	IsProcedure     bool   // true when created via CREATE PROCEDURE

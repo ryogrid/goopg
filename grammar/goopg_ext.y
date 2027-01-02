@@ -2046,8 +2046,8 @@ fn_attr:
 	/* COST/ROWS take a plain numeric, not an integer: `COST 0.5` is legal. */
 	| COST fn_number              { s := $2; $$ = func(a *fnAttrs) { a.cost = s } }
 	| ROWS fn_number              { s := $2; $$ = func(a *fnAttrs) { a.rows = s } }
-	/* SUPPORT is parsed and dropped by legacy (no AST field). */
-	| SUPPORT qualified_name      { $$ = func(a *fnAttrs) {} }
+	/* SUPPORT names the planner support function (prosupport). M0110-0001v. */
+	| SUPPORT qualified_name      { n := objectNameFromQn($2); $$ = func(a *fnAttrs) { a.support = &n } }
 	| SET fn_config_name fn_config_value
 			{
 				n, cv := $2, fnConfigOf($3)

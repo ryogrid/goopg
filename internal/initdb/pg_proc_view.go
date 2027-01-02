@@ -512,7 +512,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				prorows,  // prorows: 1000 for SRFs, 0 otherwise
 				"",       // protrftypes: NULL (goopg supports no transforms)
 				parallel, // proparallel: 'u' unsafe (default), 's' safe, 'r' restricted
-				"-",      // prosupport: regproc InvalidOid renders '-' (no support function)
+				prosupportText(cat, r.Support), // prosupport: regprocout, '-' for none (M0110-0001v)
 				fmt.Sprint(executor.RoutineVariadicOID(cat, r)), // provariadic
 				fmt.Sprintf("%d", nargDefaults), // pronargdefaults
 				pgAllArgTypesLiteral(argOIDs, r.ArgModes), // proallargtypes
@@ -573,3 +573,24 @@ func registerPgProcView(cat *catalog.InMemory) error {
 	return cat.RegisterVirtualTable(tbl)
 }
 
+
+// prosupportText is regprocout for pg_proc.prosupport: "-" for none, a
+// built-in function's name, or a user function's name, qualified unless it
+// is in pg_catalog. M0110-0001v.
+func prosupportText(cat *catalog.InMemory, oid uint32) string {
+	if oid == 0 {
+		return "-"
+	}
+	if n, ok := catalog.RegprocName(oid); ok {
+		return n
+	}
+	if rs := cat.Routines(); rs != nil {
+		if r := rs.LookupByOID(oid); r != nil {
+			if r.Schema == "" || r.Schema == "pg_catalog" {
+				return r.Name
+			}
+			return r.Schema + "." + r.Name
+		}
+	}
+	return fmt.Sprint(oid)
+}
