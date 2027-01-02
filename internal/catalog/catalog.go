@@ -24355,7 +24355,9 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 	}
 	keys := make([]string, 0, len(c.ns(dbOid).tables))
 	for k, t := range c.ns(dbOid).tables {
-		if t.Virtual {
+		// A view's column default (ALTER VIEW ... ALTER COLUMN ... SET
+		// DEFAULT) is a pg_attrdef row too (M0110-0001u).
+		if t.Virtual && t.View == nil {
 			continue
 		}
 		keys = append(keys, k)
