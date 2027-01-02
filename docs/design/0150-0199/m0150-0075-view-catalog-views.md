@@ -53,10 +53,14 @@ table supports every event. Otherwise:
 
 ## Differences that remain (deferred, in the ledger)
 
-- The initdb system views are listed with a NULL definition. goopg computes
-  them as virtual tables and does not keep their stored query, so the
-  `SELECT viewname, definition FROM pg_views WHERE schemaname = 'pg_catalog'`
-  block of the rules regress test still differs.
+- ~~The initdb system views are listed with a NULL definition.~~ Resolved by
+  M0110-0001k (2027-01-02): `internal/catalog/system_viewdefs.json` holds PG
+  18.3's `pg_get_viewdef(oid, false)` / `(oid, true)` of the 145 views,
+  recorded by `scripts/capture-system-viewdefs.sh` from a scratch PG 18.3
+  cluster; `pg_get_viewdef`, `pg_views` and `information_schema.views` return
+  them (`catalog.SystemViewDef`). The text was captured under the default
+  search\_path, and `pg_get_viewdef(oid, wrap_column)` returns the pretty text
+  without re-wrapping. Regress rules 2104 → 673.
 - The information\_schema columns are text, not the `sql_identifier`,
   `character_data` and `yes_or_no` domains, matching goopg's other
   information\_schema virtual tables.

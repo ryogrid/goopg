@@ -8751,6 +8751,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 		}
 		row[19] = "{" + strings.Join(keyNums, ",") + "}"
 		row[25] = "t" // conenforced: always true in v0
+		row = append(row, VirtualNull, exclusionOperatorsText(idx))
 		out = append(out, row)
 	}
 	// Emit NOT NULL constraints (contype='n', PG18). M0097-0023.
@@ -8911,6 +8912,12 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			}
 			out = append(out, row)
 		}
+	}
+	for i, row := range out {
+		for len(row) < 28 { // conffeqop, conexclop
+			row = append(row, VirtualNull)
+		}
+		out[i] = row
 	}
 	return out
 }
@@ -11907,6 +11914,12 @@ func (c *InMemory) registerSystemTables() {
 			// conenforced: PG18 column; true = constraint is enforced (default),
 			// false = NOT ENFORCED. goopg v0 always enforces. M0097-0026.
 			{Name: "conenforced", Type: Type{Name: "bool"}, Ordinal: 25},
+			// conffeqop / conexclop: the two oid[] columns the view lacked, so
+			// pg_dump --schema pg_catalog's COPY of the catalog failed
+			// (M0110-0001k). After conenforced, as the others are not in PG's
+			// order either; COPY and SELECT name them.
+			{Name: "conffeqop", Type: Type{Name: "oid[]"}, Ordinal: 26},
+			{Name: "conexclop", Type: Type{Name: "oid[]"}, Ordinal: 27},
 		},
 		OID: 2606,
 	}
@@ -11994,6 +12007,26 @@ func (c *InMemory) registerSystemTables() {
 	}
 	pgStatisticExt.rowsFor = func(c *InMemory) [][]string { return c.PGStatisticExtRowsForDBOid(c.statisticsDB(nil)) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_statistic_ext"] = pgStatisticExt
+
+	// pg_statistic_ext_data (StatisticExtDataRelationId 3429) — the values
+	// ANALYZE builds for extended statistics. The executor reads its rows from
+	// the database's heap (pgStatisticExtDataViewRows); registered so the
+	// relation can be selected, locked and copied — `pg_dump --schema
+	// pg_catalog` locks and dumps every table of pg_catalog (M0110-0001k).
+	// SELECT is revoked from PUBLIC as in PG (publicRevokedCatalogs).
+	pgStatisticExtData := &Table{
+		Schema: "pg_catalog", Name: "pg_statistic_ext_data", Virtual: true, OID: 3429,
+		Columns: []Column{
+			{Name: "stxoid", Type: Type{Name: "oid"}, Ordinal: 0},
+			{Name: "stxdinherit", Type: Type{Name: "bool"}, Ordinal: 1},
+			{Name: "stxdndistinct", Type: Type{Name: "pg_ndistinct"}, Ordinal: 2},
+			{Name: "stxddependencies", Type: Type{Name: "pg_dependencies"}, Ordinal: 3},
+			{Name: "stxdmcv", Type: Type{Name: "pg_mcv_list"}, Ordinal: 4},
+			{Name: "stxdexpr", Type: Type{Name: "pg_statistic", IsArray: true}, Ordinal: 5},
+		},
+	}
+	pgStatisticExtData.rowsFor = func(c *InMemory) [][]string { return nil }
+	c.ns(DefaultDBOid).tables["pg_catalog.pg_statistic_ext_data"] = pgStatisticExtData
 
 	// pg_collation — stores collation definitions (OID 3456).
 	// This virtual stub lets psql \d+ meta-queries succeed instead of erroring
@@ -13430,6 +13463,23 @@ func (c *InMemory) registerSystemTables() {
 	}
 	pgShseclabel.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_shseclabel"] = pgShseclabel
+
+	// pg_seclabel (SecLabelRelationId 3596) — security labels of non-shared
+	// objects. goopg applies no SECURITY LABEL (no label provider is loaded),
+	// so the table is empty, as on a stock cluster; registered so it can be
+	// selected, locked and copied (`pg_dump --schema pg_catalog`, M0110-0001k).
+	pgSeclabel := &Table{
+		Schema: "pg_catalog", Name: "pg_seclabel", Virtual: true, OID: 3596,
+		Columns: []Column{
+			{Name: "objoid", Type: Type{Name: "oid"}, Ordinal: 0},
+			{Name: "classoid", Type: Type{Name: "oid"}, Ordinal: 1},
+			{Name: "objsubid", Type: Type{Name: "int4"}, Ordinal: 2},
+			{Name: "provider", Type: Type{Name: "text"}, Ordinal: 3},
+			{Name: "label", Type: Type{Name: "text"}, Ordinal: 4},
+		},
+	}
+	pgSeclabel.rowsFor = func(c *InMemory) [][]string { return nil }
+	c.ns(DefaultDBOid).tables["pg_catalog.pg_seclabel"] = pgSeclabel
 
 	// pg_shdepend (SharedDependRelationId 1214, pg_shdepend.h) — dependencies
 	// of objects on shared objects (owners and policy roles). The rows are
@@ -25456,4 +25506,43 @@ func PGStatisticColumns() []Column {
 		cols[i].NotNull = i < 21 // every column before stanumbers1
 	}
 	return cols
+}
+
+// exclusionOperatorsText is pg_constraint.conexclop of a constraint-backed
+// index: the operators of a WITHOUT OVERLAPS key (= on the leading columns,
+// && on the last, range or multirange) or of a GiST overlap exclusion on box;
+// NULL for a UNIQUE / PRIMARY KEY and for the exclusion operators goopg does
+// not resolve to an OID (M0110-0001k).
+func exclusionOperatorsText(idx *Index) string {
+	ops := make([]string, 0, len(idx.Columns))
+	switch {
+	case idx.WithoutOverlaps:
+		for i, name := range idx.Columns {
+			multi := false
+			if idx.Table != nil {
+				for _, col := range idx.Table.Columns {
+					if col.Name == name {
+						multi = strings.Contains(strings.ToLower(col.Type.Name), "multirange")
+					}
+				}
+			}
+			switch last := i == len(idx.Columns)-1; {
+			case last && multi:
+				ops = append(ops, "2868") // anymultirange && anymultirange
+			case last:
+				ops = append(ops, "3888") // anyrange && anyrange
+			case multi:
+				ops = append(ops, "2860") // anymultirange = anymultirange
+			default:
+				ops = append(ops, "3882") // anyrange = anyrange
+			}
+		}
+	case idx.IsExclusion && idx.ExclusionOp == "&&":
+		for range idx.Columns {
+			ops = append(ops, "500") // box && box, the one overlap exclusion goopg checks
+		}
+	default:
+		return VirtualNull
+	}
+	return "{" + strings.Join(ops, ",") + "}"
 }

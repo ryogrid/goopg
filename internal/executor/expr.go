@@ -11752,26 +11752,21 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		var view *catalog.Table
+		var relOID uint32
 		if arg.Kind == KindInt {
-			if t, found := im.LookupTableByOID(uint32(arg.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-				view = t
-			}
+			relOID = uint32(arg.Int)
 		} else if v, perr := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32); perr == nil {
-			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-				view = t
-			}
+			relOID = uint32(v)
 		} else {
 			oid, err := regIdentifierInput(NewStringDatum(arg.StringValue()), "regclass", ctx, 0)
 			if err != nil {
 				return NullDatum, err
 			}
-			if t, found := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
-				view = t
-			}
+			relOID = uint32(oid.Int)
 		}
-		if view == nil || view.View == nil || view.ViewDef == "" {
-			return NullDatum, nil
+		var view *catalog.Table
+		if t, found := im.LookupTableByOID(relOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
+			view = t
 		}
 		pretty := false
 		if len(x.Args) >= 2 {
@@ -11780,6 +11775,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			pretty = pv.Kind != KindBool || pv.BoolValue()
+		}
+		if view == nil || view.View == nil {
+			// An initdb system view: PG 18.3's own text (M0110-0001k).
+			if sv, ok := catalog.SystemViewByOID(relOID); ok {
+				if def, ok := catalog.SystemViewDef(sv.Schema, sv.Name, pretty); ok {
+					return NewStringDatum(def), nil
+				}
+			}
+		}
+		if view == nil || view.View == nil || view.ViewDef == "" {
+			return NullDatum, nil
 		}
 		if txt, ok := viewDefinitionText(ctx, im, view, pretty); ok {
 			return NewStringDatum(txt), nil

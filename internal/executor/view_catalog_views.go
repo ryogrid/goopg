@@ -8,8 +8,9 @@ import (
 // The system views that list views (system_views.sql pg_views and
 // pg_matviews, information_schema.sql views), per database: relations of
 // relkind 'v' / 'm' with pg_get_viewdef(c.oid) as their definition. goopg's
-// own system views are virtual tables without a stored query, so they are
-// listed with a NULL definition. M0150-0075.
+// own system views are virtual tables without a stored query; they are
+// listed with PG 18.3's definitions (catalog.SystemViewDef). M0150-0075,
+// M0110-0001k.
 
 // viewDefinitionText is pg_get_viewdef(view, pretty) for a view or
 // materialized view: the stored query deparsed as ruleutils prints it, or the
@@ -41,6 +42,15 @@ func viewDefinitionText(ctx *Context, im *catalog.InMemory, view *catalog.Table,
 		def = applyViewColumnAliases(def, view.ViewColumnAliases)
 	}
 	return displayOperators(ctx, def) + ";", true
+}
+
+// systemViewDefCell is pg_get_viewdef(c.oid) of a system view, PG 18.3's
+// text (catalog.SystemViewDef, M0110-0001k).
+func systemViewDefCell(sv catalog.SystemView) string {
+	if def, ok := catalog.SystemViewDef(sv.Schema, sv.Name, false); ok {
+		return def
+	}
+	return catalog.VirtualNull
 }
 
 // viewCatalogViewRows serves the three views for valuesOp.Open.
@@ -90,7 +100,7 @@ func pgViewsRows(ctx *Context) [][]string {
 	}
 	var rows [][]string
 	for _, sv := range catalog.SeedSystemViews() {
-		rows = append(rows, []string{sv.Schema, sv.Name, im.RoleNameForOID(catalog.BootstrapSuperuserOID), catalog.VirtualNull})
+		rows = append(rows, []string{sv.Schema, sv.Name, im.RoleNameForOID(catalog.BootstrapSuperuserOID), systemViewDefCell(sv)})
 	}
 	for _, t := range im.ViewRelations(db) {
 		if catalog.TableRelkind(t) != "v" {
@@ -146,7 +156,11 @@ func informationSchemaViewsRows(ctx *Context) [][]string {
 	}
 	var rows [][]string
 	for _, sv := range catalog.SeedSystemViews() {
-		rows = append(rows, []string{dbName, sv.Schema, sv.Name, catalog.VirtualNull, "NONE", "NO", "NO", "NO", "NO", "NO"})
+		def := catalog.VirtualNull
+		if usage(catalog.BootstrapSuperuserOID) {
+			def = systemViewDefCell(sv)
+		}
+		rows = append(rows, []string{dbName, sv.Schema, sv.Name, def, "NONE", "NO", "NO", "NO", "NO", "NO"})
 	}
 	tempOwner := sessionTempOwner(ctx)
 	for _, t := range im.ViewRelations(db) {

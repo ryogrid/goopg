@@ -1152,7 +1152,13 @@ func buildCopySource(plan *optimizer.Copy) (Operator, []catalog.Column, []int, e
 	if plan.Table == nil {
 		return nil, nil, nil, &ExecError{Code: "XX000", Pos: plan.Pos(), Message: "COPY TO: plan has neither Table nor Query"}
 	}
-	scan := newSeqScanOp(&optimizer.SeqScan{Table: plan.Table})
+	var scan Operator = newSeqScanOp(&optimizer.SeqScan{Table: plan.Table})
+	if plan.Table.Virtual {
+		// A virtual catalog's rows are computed, as a SELECT of it reads
+		// them; its heap, if any, is in PG's column order, not the table's
+		// (M0110-0001k: COPY pg_catalog.pg_constraint TO stdout).
+		scan = newValuesOp(optimizer.VirtualTableValues(plan.Table))
+	}
 	declared := plan.Table.Columns
 	// projection only needed when ColumnIndex is non-default.
 	projection := plan.ColumnIndex

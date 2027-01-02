@@ -7293,6 +7293,13 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 	return &StringConst{pos: pos, Value: value}
 }
 
+// VirtualTableValues is the scan of a virtual catalog table a FROM clause
+// plans (buildVirtualValues), for COPY tbl TO, which has no FROM clause
+// (M0110-0001k).
+func VirtualTableValues(tbl *catalog.Table) *Values {
+	return buildVirtualValues(0, tbl, tableSchema(tbl))
+}
+
 func buildVirtualValues(pos int, tbl *catalog.Table, schema Schema) *Values {
 	n := 0
 	if tbl.VirtualRows != nil {
