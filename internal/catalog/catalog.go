@@ -8498,7 +8498,7 @@ func (c *InMemory) PGIndexesRowsForDBOid(dbOid uint32) [][]string {
 				schema,
 				t.Name,
 				idx.Name,
-				"", // tablespace
+				c.tablespaceNameLocked(idx.Tablespace), // LEFT JOIN pg_tablespace ON reltablespace, M0150-0156
 				BuildIndexDef(idx),
 			})
 		}
@@ -8526,14 +8526,44 @@ func (c *InMemory) PGTablesRowsForDBOid(dbOid uint32) [][]string {
 		if t.Virtual {
 			continue
 		}
+		// system_views.sql pg_tables: relkind r and p only.
+		if k := TableRelkind(t); k != "r" && k != "p" {
+			continue
+		}
 		schema := t.Schema
 		if schema == "" {
 			schema = "public"
 		}
 		owner := c.roleTextLocked(t.OwnerOID())
-		out = append(out, []string{schema, t.Name, owner})
+		out = append(out, []string{schema, t.Name, owner,
+			c.tablespaceNameLocked(t.Tablespace),
+			boolToPGChar(len(c.ns(dbOid).byTable[t.OID]) > 0),         // hasindexes = relhasindex
+			boolToPGChar(t.RuleIsCanonical || len(t.Rules) > 0),       // hasrules
+			boolToPGChar(len(t.Triggers)+len(t.InternalTriggers) > 0), // hastriggers
+			boolToPGChar(t.RowSecurity),                               // rowsecurity
+		})
 	}
 	return out
+}
+
+// tablespaceNameLocked is the spcname of a relation's reltablespace, NULL for
+// 0 (the database's default, which the views' LEFT JOIN does not match).
+// M0150-0156.
+func (c *InMemory) tablespaceNameLocked(oid uint32) string {
+	switch oid {
+	case 0:
+		return VirtualNull
+	case DefaultTablespaceOID:
+		return "pg_default"
+	case GlobalTablespaceOID:
+		return "pg_global"
+	}
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return ts.name
+		}
+	}
+	return VirtualNull
 }
 
 // PGConstraintRowsForDBOid builds the pg_constraint row-set for dbOid's own
@@ -10773,6 +10803,12 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "schemaname", Type: Type{Name: "text"}, Ordinal: 0},
 			{Name: "tablename", Type: Type{Name: "text"}, Ordinal: 1},
 			{Name: "tableowner", Type: Type{Name: "text"}, Ordinal: 2},
+			// system_views.sql's remaining columns. M0150-0156.
+			{Name: "tablespace", Type: Type{Name: "text"}, Ordinal: 3},
+			{Name: "hasindexes", Type: Type{Name: "bool"}, Ordinal: 4},
+			{Name: "hasrules", Type: Type{Name: "bool"}, Ordinal: 5},
+			{Name: "hastriggers", Type: Type{Name: "bool"}, Ordinal: 6},
+			{Name: "rowsecurity", Type: Type{Name: "bool"}, Ordinal: 7},
 		},
 		OID:     1259101, // synthetic — upstream's pg_tables is a view, no fixed OID
 		Virtual: true,
