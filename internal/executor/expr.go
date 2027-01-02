@@ -4978,6 +4978,18 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 		return Datum{Kind: KindInt, Int: int64(int32(uint32(h)))}, nil
 	}
 	base := strings.TrimSuffix(name, "extended")
+	if base == "interval_hash" || base == "interval_hash_" {
+		// interval_hash / interval_hash_extended (timestamp.c): hashint8 of the
+		// low 64 bits of interval_cmp_value, time + (month*30 + day) days in
+		// microseconds — so '30 days' and '1 month' hash alike. Wrapping int64
+		// arithmetic gives exactly those low bits. M0150-0139.
+		if v.Kind != KindInterval {
+			return typeErr()
+		}
+		days := int64(v.IntervalMonthsValue())*30 + int64(v.IntervalDaysValue())
+		v = NewIntDatum(v.IntervalMicrosValue() + days*86400000000)
+		base = "hashint8"
+	}
 	switch base {
 	case "hashtid":
 		tid, err := ParseTID(v.StringValue())
@@ -7795,11 +7807,13 @@ func intervalUnitError(field string, pos int) (Datum, error) {
 		"julian": true, "timezone": true, "timezone_hour": true,
 		"timezone_minute": true,
 	}
+	// interval_part_common reports both with no error position. M0150-0139.
+	_ = pos
 	if knownUnsupported[field] {
-		return Datum{}, &ExecError{Code: "0A000", Pos: pos,
+		return Datum{}, &ExecError{Code: "0A000",
 			Message: fmt.Sprintf("unit %q not supported for type interval", field)}
 	}
-	return Datum{}, &ExecError{Code: "22023", Pos: pos,
+	return Datum{}, &ExecError{Code: "22023",
 		Message: fmt.Sprintf("unit %q not recognized for type interval", field)}
 }
 
@@ -17200,7 +17214,7 @@ case "pg_char_to_encoding":
 		"hashchar", "hashcharextended", "hashfloat4", "hashfloat4extended",
 		"hashfloat8", "hashfloat8extended", "hashname", "hashnameextended",
 		"hashtext", "hashtextextended", "hashbpchar", "hashbpcharextended",
-		"hashtid", "hashtidextended":
+		"hashtid", "hashtidextended", "interval_hash", "interval_hash_extended":
 		return evalHashFunc(name, x, slot, ctx)
 	}
 

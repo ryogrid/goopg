@@ -1,7 +1,9 @@
 package parser
 
 import (
+	"errors"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 )
@@ -234,7 +236,14 @@ func IntervalUnitKnown(unit string) bool {
 // DTERR_BAD_FORMAT (`interval '1 qtr'`/`interval '1 tz'` → 22007), so they must
 // fall through to the caller's error path here too.
 func canonicalIntervalUnit(w string) (string, bool) {
-	switch strings.ToLower(w) {
+	lw := strings.ToLower(w)
+	// DecodeUnits compares a token on its first TOKMAXLEN (10) bytes only, so
+	// "millenniums" is "millennium" and "microseconds" the table's
+	// "microsecon" (datetime.c datebsearch / strncmp). M0150-0139.
+	if len(lw) > 10 {
+		lw = lw[:10]
+	}
+	switch lw {
 	case "year", "years", "yr", "yrs", "y":
 		return "year", true
 	case "month", "months", "mon", "mons":
@@ -255,9 +264,9 @@ func canonicalIntervalUnit(w string) (string, bool) {
 		return "minute", true
 	case "second", "seconds", "sec", "secs", "s":
 		return "second", true
-	case "millisecond", "milliseconds", "ms", "msec", "msecs":
+	case "millisecond", "milliseconds", "millisecon", "ms", "msec", "msecs", "mseconds":
 		return "millisecond", true
-	case "microsecond", "microseconds", "us", "usec", "usecs", "usecond", "useconds":
+	case "microsecond", "microseconds", "microsecon", "us", "usec", "usecs", "usecond", "useconds":
 		return "microsecond", true
 	default:
 		return "", false
@@ -351,7 +360,7 @@ func parseYearMonthField64(f string) (months int64, isYM, overflow bool) {
 // present, applies to the whole time component (PostgreSQL DecodeTime +
 // leading sign handling). Returns ok=false for anything that isn't a valid
 // colon-delimited time.
-func parseIntervalTimeToken(tok string) (micros int64, ok bool) {
+func parseIntervalTimeToken(tok string) (micros int64, ok, overflow bool) {
 	neg := false
 	switch {
 	case strings.HasPrefix(tok, "-"):
@@ -361,31 +370,54 @@ func parseIntervalTimeToken(tok string) (micros int64, ok bool) {
 	}
 	parts := strings.Split(tok, ":")
 	if len(parts) < 2 || len(parts) > 3 {
-		return 0, false
+		return 0, false, false
 	}
 	hh, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil && errors.Is(err, strconv.ErrRange) {
+		return 0, false, true // strtoi64 ERANGE: DTERR_FIELD_OVERFLOW
+	}
 	if err != nil || hh < 0 {
-		return 0, false
+		return 0, false, false
 	}
 	mm, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || mm < 0 {
-		return 0, false
+		return 0, false, false
 	}
-	micros = hh*usecsPerHour + mm*usecsPerMinute
+	var sv int64
+	var sf float64
 	if len(parts) == 3 {
 		// Seconds field may carry a fractional part (`06.789`). Reuse the
 		// magnitude splitter + AdjustFractMicroseconds rounding so the
 		// sub-second handling matches every other interval entry point.
-		sv, sf, sok := ParseIntervalMagnitude(parts[2])
+		var sok bool
+		sv, sf, sok = ParseIntervalMagnitude(parts[2])
 		if !sok || sv < 0 {
-			return 0, false
+			return 0, false, false
 		}
-		micros += sv*usecsPerSecond + intervalFractMicros(sf, usecsPerSecond)
+	}
+	// DecodeTimeCommon's sanity check, then DecodeTimeForInterval's
+	// int64_multiply_add of hours, minutes and seconds into the microseconds:
+	// either failing is DTERR_FIELD_OVERFLOW (22015), not a bad format.
+	// M0150-0139.
+	if mm > 59 || sv > 60 {
+		return 0, false, true
+	}
+	micros = intervalFractMicros(sf, usecsPerSecond)
+	for _, term := range [][2]int64{{hh, usecsPerHour}, {mm, usecsPerMinute}, {sv, usecsPerSecond}} {
+		hi, lo := bits.Mul64(uint64(term[0]), uint64(term[1]))
+		if hi != 0 || lo > math.MaxInt64 {
+			return 0, false, true
+		}
+		sum, carry := addInt64(micros, int64(lo))
+		if !carry {
+			return 0, false, true
+		}
+		micros = sum
 	}
 	if neg {
 		micros = -micros
 	}
-	return micros, true
+	return micros, true, false
 }
 
 // inDatetktbl reports whether an all-letter token is a key in PostgreSQL's
@@ -1300,6 +1332,14 @@ func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalSta
 	prevAbsorbs := false
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
+		// ParseDateTime ends a field that starts `digits.digits` at the next
+		// non-digit and skips the ':' after it, so `2562047788.1:0:54.775807`
+		// is the number 2562047788.1 and the time 0:54.775807 — the number
+		// then counts days (DTK_NUMBER before DTK_TIME). M0150-0139.
+		if num, rest, ok := splitNumberBeforeTime(f); ok {
+			fields = append(fields[:i], append([]string{num, rest}, fields[i+1:]...)...)
+			f = num
+		}
 		if strings.ContainsRune(f, ':') {
 			// Time component (HH:MM[:SS]). PostgreSQL's DecodeTimeForInterval
 			// stamps DTK_TIME_M (HOUR|MINUTE|all SECOND slots) whether or not a
@@ -1313,7 +1353,16 @@ func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalSta
 					f = "0:" + f
 				}
 			}
-			mu, tok := parseIntervalTimeToken(f)
+			mu, tok, tover := parseIntervalTimeToken(f)
+			if tover {
+				// A signed time that DecodeTimeForInterval refuses falls through
+				// to the DTK_NUMBER case (DTK_TZ), which cannot read it: a bad
+				// format, not an overflow.
+				if f[0] == '-' || f[0] == '+' {
+					return bad()
+				}
+				return overflow()
+			}
 			if !tok || !add(imTime) {
 				return bad()
 			}
@@ -1438,4 +1487,24 @@ func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalSta
 		return bad()
 	}
 	return acc, IntervalOK
+}
+
+// splitNumberBeforeTime splits `D.D:time` (digits, a point, digits, then a
+// colon whose remainder still holds a colon) into the number and the time.
+func splitNumberBeforeTime(f string) (num, rest string, ok bool) {
+	i := 0
+	for i < len(f) && isASCIIDigit(f[i]) {
+		i++
+	}
+	if i == 0 || i >= len(f) || f[i] != '.' {
+		return "", "", false
+	}
+	j := i + 1
+	for j < len(f) && isASCIIDigit(f[j]) {
+		j++
+	}
+	if j == i+1 || j >= len(f) || f[j] != ':' || !strings.ContainsRune(f[j+1:], ':') {
+		return "", "", false
+	}
+	return f[:j], f[j+1:], true
 }
