@@ -464,6 +464,18 @@ func (m *Manager) ChecksumsEnabled() bool { return m.cfg.ChecksumsEnabled }
 // bytes. The block must already exist (i.e. blk < NBlocks); use
 // Extend to grow the relation.
 func (m *Manager) WriteBlock(rel RelFileNode, blk BlockNumber, buf []byte) error {
+	return m.writeBlock(rel, blk, buf, true)
+}
+
+// WriteBlockFromPool is WriteBlock for a page the buffer pool writes out of
+// its own slot (FlushBuffer): OnBlockWritten, which drops a cached copy a
+// write behind the pool's back made stale, must not throw out the very page
+// just written — a background write then cost the next read. M0150-0143.
+func (m *Manager) WriteBlockFromPool(rel RelFileNode, blk BlockNumber, buf []byte) error {
+	return m.writeBlock(rel, blk, buf, false)
+}
+
+func (m *Manager) writeBlock(rel RelFileNode, blk BlockNumber, buf []byte, notify bool) error {
 	rel = rel.Canonical()
 	if len(buf) != BlockSize {
 		return fmt.Errorf("WriteBlock: buf is %d bytes, want %d", len(buf), BlockSize)
@@ -481,7 +493,7 @@ func (m *Manager) WriteBlock(rel RelFileNode, blk BlockNumber, buf []byte) error
 	if err := f.writeBlock(blk, buf); err != nil {
 		return err
 	}
-	if m.OnBlockWritten != nil {
+	if notify && m.OnBlockWritten != nil {
 		m.OnBlockWritten(rel, blk)
 	}
 	return nil

@@ -52,7 +52,20 @@ func EncodeHeapMultiInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, o
 	if logical {
 		main[0] |= xlhInsertContainsNewTuple
 	}
-	if visCleared {
+	// Tuples that all carry HEAP_XMIN_FROZEN are a COPY FREEZE batch
+	// (TABLE_INSERT_FROZEN): they never clear the page's visibility bits, and
+	// onto an empty page they set them (XLH_INSERT_ALL_FROZEN_SET).
+	frozen := true
+	for _, t := range tuples {
+		if !storage.HeapXminIsFrozen(binary.LittleEndian.Uint16(t[20:22])) {
+			frozen = false
+			break
+		}
+	}
+	switch {
+	case frozen && initPage:
+		main[0] |= xlogHeapInsertAllFrozenSet
+	case visCleared && !frozen:
 		main[0] |= xlogHeapInsertAllVisibleCleared
 	}
 	if last {

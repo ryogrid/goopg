@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -97,6 +98,7 @@ func (c *CopyFromExecutor) flushLocal(b *copyBuffer, rows []Row, lines []int64) 
 	defer func() { c.at = saved }()
 	rel, cols := b.bulk.rel, b.tbl.Columns
 	prepared := make([]preparedHeapTuple, len(rows))
+	defer c.frozenWrites()()
 	for i, row := range rows {
 		var err error
 		if prepared[i], err = prepareHeapTuple(c.ctx, rel, cols, row); err != nil {
@@ -104,6 +106,7 @@ func (c *CopyFromExecutor) flushLocal(b *copyBuffer, rows []Row, lines []int64) 
 		}
 	}
 	places, err := heapMultiInsert(c.ctx, rel, prepared, b.bulk)
+	c.ctx.insertFrozen = false // the index entries and AFTER ROW events below are not the COPY's rows
 	if err != nil {
 		return c.ctx.withErrContext(err)
 	}
@@ -162,7 +165,9 @@ func (c *CopyFromExecutor) storeRow(tbl *catalog.Table, row Row) error {
 		c.bulk = newBulkInsertState(rel)
 	}
 	c.ctx.bulkInsert = c.bulk
+	restore := c.frozenWrites()
 	ptr, err := writeHeapRowReturning(c.ctx, rel, tbl.Columns, row)
+	restore()
 	c.ctx.bulkInsert = nil
 	if err != nil {
 		return err
@@ -173,4 +178,14 @@ func (c *CopyFromExecutor) storeRow(tbl *catalog.Table, row Row) error {
 	recordRelInsert(c.ctx, tableOIDFromCatalog(tbl), 1)
 	c.rowsIn++
 	return c.finishRow(tbl, row, ptr)
+}
+
+// frozenWrites sets TABLE_INSERT_FROZEN for the heap writes of a COPY FREEZE
+// (CopyFrom: ti_options |= TABLE_INSERT_FROZEN) and returns what clears it.
+func (c *CopyFromExecutor) frozenWrites() func() {
+	if !optimizer.CopyFreeze(c.plan.Options) {
+		return func() {}
+	}
+	c.ctx.insertFrozen = true
+	return func() { c.ctx.insertFrozen = false }
 }

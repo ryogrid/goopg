@@ -3368,7 +3368,7 @@ func (p *Pool) flushSlot(tag BufferTag, page Page) error {
 			}
 		}
 	}
-	if err := p.mgr.WriteBlock(tag.Rel, tag.Block, page); err != nil {
+	if err := p.mgr.WriteBlockFromPool(tag.Rel, tag.Block, page); err != nil {
 		return err
 	}
 	// OnFlushSnapshot fires AFTER WriteBlock succeeds (M-NIGHTLY

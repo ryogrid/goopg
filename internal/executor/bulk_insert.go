@@ -180,12 +180,23 @@ func putHeapTuples(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumbe
 		}
 		return 0, empty, failed
 	}
+	// heap_multi_insert: frozen rows on a page that was empty make it
+	// all-visible (all_frozen_set; the record says XLH_INSERT_ALL_FROZEN_SET),
+	// and frozen rows never clear the page's bits.
+	allFrozenSet := ctx.insertFrozen && empty
+	if allFrozenSet {
+		storage.PageSetAllVisible(page)
+	}
 	if err := logHeapMultiInsert(ctx.Pool, slot, rel, blk, offsets, added, empty, len(added) == len(tuples)); err != nil {
 		copy(page, before)
 		*places = (*places)[:len(*places)-len(added)]
 		return 0, empty, err
 	}
-	if ctx.VM != nil {
+	switch {
+	case ctx.VM == nil:
+	case allFrozenSet:
+		ctx.VM.SetAllFrozen(rel, blk)
+	case !ctx.insertFrozen:
 		ctx.VM.ClearBlockNoWAL(rel, blk)
 	}
 	return len(added), empty, failed

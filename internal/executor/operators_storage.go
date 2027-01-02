@@ -6692,6 +6692,10 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	if len(bitmap) > 0 {
 		tuple.Header.Infomask |= storage.HeapHasNull
 	}
+	// heap_prepare_insert with HEAP_INSERT_FROZEN: xmin stays, marked frozen.
+	if ctx.insertFrozen {
+		tuple.Header.Infomask |= storage.HeapXminFrozen
+	}
 	tuple.Header.SetNatts(len(cols))
 	// HEAP_HASVARWIDTH: PG18's nocachegetattr fast path crashes when
 	// this bit is missing on a TupleDesc with varlena attrs. Mirrors

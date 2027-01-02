@@ -30,6 +30,12 @@ func (c *CopyFromExecutor) refuseFreeze() error {
 	case c.plan.Table.ForeignServerName != "":
 		return &ExecError{Code: "0A000", Message: "cannot perform COPY FREEZE on a foreign table"}
 	}
+	// BeginCopyFrom: frozen rows would be visible to a snapshot or a portal
+	// the transaction already holds (ThereAreNoReadyPortals); an open cursor
+	// refuses the FREEZE. M0150-0143.
+	if c.ctx.CursorRows != nil && len(c.ctx.CursorRows()) > 0 {
+		return &ExecError{Code: "25000", Message: "cannot perform COPY FREEZE because of prior transaction activity"}
+	}
 	// BeginCopyFrom: only a table created or truncated in the current
 	// subtransaction can take frozen rows. M0150-0038.
 	if sess, ok := c.ctx.Session.(*BasicSession); !ok || !sess.NewInCurrentSubxact(c.plan.Table.OID) {

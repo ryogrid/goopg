@@ -527,6 +527,11 @@ type Context struct {
 	// PG's RelationGetBufferForTuple does with a bistate (hio.c). Only writes
 	// to bulkInsert.rel consult it. M0146-0009h.
 	bulkInsert *bulkInsertState
+	// insertFrozen is TABLE_INSERT_FROZEN: COPY FREEZE sets it around its own
+	// heap writes, so the rows are stored with HEAP_XMIN_FROZEN and an empty
+	// page they fill becomes all-visible and all-frozen (heap_multi_insert).
+	// M0150-0143.
+	insertFrozen bool
 
 	// AnalyzeRandSeed, when non-zero, makes ANALYZE's reservoir
 	// sampler reproducible. Tests set it; production leaves it
