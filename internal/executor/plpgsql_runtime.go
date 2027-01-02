@@ -157,6 +157,10 @@ func checkQueries(ctx *Context, b *plpgsql.Block, r *catalog.Routine) error {
 // checkReturns has the checks of make_return_stmt, make_return_next_stmt and
 // make_return_query_stmt.
 func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
+	// An event trigger function is compiled with fn_rettype VOIDOID
+	// (pl_comp.c do_compile, PLPGSQL_EVENT_TRIGGER), so a bare RETURN ends
+	// it (M0110-0001n).
+	returnsVoid := r.ReturnType.Name == "void" || strings.EqualFold(r.ReturnType.Name, "event_trigger")
 	for _, ret := range b.Returns {
 		se := plpgsql.SyntaxError{Code: "42804", Pos: ret.ValuePos, Near: ret.Pos}
 		out := routineHasOutParams(r)
@@ -183,9 +187,9 @@ func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
 			se.Code, se.Message = "42601", "RETURN cannot have a parameter in a procedure"
 		case r.IsProcedure:
 			continue
-		case r.ReturnType.Name == "void" && ret.HasValue:
+		case returnsVoid && ret.HasValue:
 			se.Message = "RETURN cannot have a parameter in function returning void"
-		case r.ReturnType.Name != "void" && !ret.HasValue:
+		case !returnsVoid && !ret.HasValue:
 			se.Code, se.Message = "42601", "missing expression at or near \";\""
 		default:
 			continue
