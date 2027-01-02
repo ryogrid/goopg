@@ -460,6 +460,20 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 			if oid, ok := relationRowtypeForName(ctx, schema, typeName); ok {
 				return NewIntDatum(int64(oid)), nil
 			}
+			// A user type's array is in pg_type as "_name" (makeArrayTypeName),
+			// and typenameTypeId finds it by that typname as well: `'_dn'::regtype`
+			// is dn[] for a domain, enum, composite, range or table rowtype.
+			// M0150-0138.
+			if elem, ok := strings.CutPrefix(typeName, "_"); ok && elem != "" {
+				spelledElem := typeLookupName(parser.ObjectName{Schema: schema, Name: elem})
+				elemOID, isType := userTypeOIDForName(ctx.Catalog, spelledElem)
+				isType = isType && userTypeOnPath(ctx, elemOID, schema)
+				if _, isRel := relationRowtypeForName(ctx, schema, elem); isType || isRel {
+					if oid := parsefunc.NewCatalog(ctx.Catalog).TypeOID(catalog.Type{Name: spelledElem, IsArray: true}); oid != 0 {
+						return NewIntDatum(int64(oid)), nil
+					}
+				}
+			}
 		}
 		return NullDatum, &ExecError{Code: "42704", Pos: pos,
 			Message: fmt.Sprintf("type %q does not exist", regDisplayName(schema, typeName))}
