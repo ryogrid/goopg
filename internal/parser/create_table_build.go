@@ -59,7 +59,8 @@ func (ct *CreateTableStmt) addElements(yylex yyLexer, elems []*tableElem) {
 			}
 			if e.namedPk == nil {
 				addKey(TableConstraintDef{Columns: e.pk, IncludeColumns: e.pkIncl, IsPrimary: true,
-					Deferrable: ct.PrimaryKeyDeferrable, InitiallyDeferred: ct.PrimaryKeyInitiallyDeferred, IndexTablespace: e.pkTS})
+					Deferrable: ct.PrimaryKeyDeferrable, InitiallyDeferred: ct.PrimaryKeyInitiallyDeferred, IndexTablespace: e.pkTS,
+					WithoutOverlaps: e.pkPeriod})
 			}
 		}
 		for _, u := range e.uq {
@@ -73,7 +74,8 @@ func (ct *CreateTableStmt) addElements(yylex yyLexer, elems []*tableElem) {
 			ct.TableUniqueNullsNotDistinct = append(ct.TableUniqueNullsNotDistinct, e.uqNND)
 			ct.TableUniqueDeferrable = append(ct.TableUniqueDeferrable, def)
 			ct.TableUniqueInitiallyDeferred = append(ct.TableUniqueInitiallyDeferred, initDef)
-			addKey(TableConstraintDef{Columns: u, IncludeColumns: e.uqIncl, NullsNotDistinct: e.uqNND, Deferrable: def, InitiallyDeferred: initDef, IndexTablespace: e.uqTS})
+			addKey(TableConstraintDef{Columns: u, IncludeColumns: e.uqIncl, NullsNotDistinct: e.uqNND, Deferrable: def, InitiallyDeferred: initDef, IndexTablespace: e.uqTS,
+				WithoutOverlaps: e.uqPeriod})
 		}
 		if e.fkDef != nil {
 			ct.TableForeignKeys = append(ct.TableForeignKeys, *e.fkDef)

@@ -4295,7 +4295,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 									s.PrimaryKey = append(s.PrimaryKey, idx.Columns...)
 									s.Constraints = append(s.Constraints, parser.TableConstraint{Key: &parser.TableConstraintDef{
 										Columns: idx.Columns, IncludeColumns: idx.IncludeColumns, IsPrimary: true,
-										Deferrable: idx.Deferrable, InitiallyDeferred: idx.InitiallyDeferred}})
+										Deferrable: idx.Deferrable, InitiallyDeferred: idx.InitiallyDeferred, WithoutOverlaps: idx.WithoutOverlaps}})
 									// Carry forward the source PK's deferrability, mirroring
 									// PG's generateClonedIndexStmt (parse_utilcmd.c:1804-1805):
 									// index->deferrable = conrec->condeferrable;
@@ -4309,6 +4309,12 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 						// Copy unique (non-PK) non-partial indexes and non-unique plain indexes.
 						for _, idx := range im2.IndexesOnTable(src, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 							if idx.Primary || idx.HasPredicate || idx.IsExclusion {
+								continue
+							}
+							if idx.WithoutOverlaps { // its GiST key, not a btree (M0110-0001j)
+								s.Constraints = append(s.Constraints, parser.TableConstraint{Key: &parser.TableConstraintDef{
+									Columns: idx.Columns, IncludeColumns: idx.IncludeColumns, WithoutOverlaps: true,
+									Deferrable: idx.Deferrable, InitiallyDeferred: idx.InitiallyDeferred}})
 								continue
 							}
 							if idx.Unique {
@@ -5677,7 +5683,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	notNullHeapDirty := false
 	pkCols := primaryKeyColumns(keys)
 	for _, k := range keys {
-		if err := o.createKeyIndex(s, tbl, *k.Key); err != nil {
+		if err := o.createKeyIndex(s, tbl, *k.Key, k.Pos); err != nil {
 			return err
 		}
 	}
@@ -12080,10 +12086,14 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 	if tsErr != nil {
 		return tsErr
 	}
-	// Stamped through btreeIndexProps so the CREATE INDEX WAL record carries
-	// it (a post-build assignment reverts to 0 across a restart).
-	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, true, false, nil, nil, &btreeIndexProps{Tablespace: consTSOID,
+	if act.WithoutOverlaps {
+		if err := o.addWithoutOverlapsIndex(tbl, act, idxName, true); err != nil {
+			return err
+		}
+	} else if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, true, false, nil, nil, &btreeIndexProps{Tablespace: consTSOID,
 		IsConstraint: true, IncludeColumns: act.IncludeColumns, Deferrable: act.Deferrable, InitiallyDeferred: act.InitiallyDeferred}); err != nil {
+		// Stamped through btreeIndexProps so the CREATE INDEX WAL record carries
+		// it (a post-build assignment reverts to 0 across a restart).
 		return err
 	}
 	// M0134-0002 C3 slice 2: PG's ATRewriteTable verify scan
@@ -12688,6 +12698,12 @@ func (o *ddlOp) execAlterTableAddUnique(tbl *catalog.Table, act parser.AlterTabl
 	consTSOID, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.IndexTablespace)
 	if tsErr != nil {
 		return tsErr
+	}
+	if act.WithoutOverlaps {
+		if err := o.addWithoutOverlapsIndex(tbl, act, idxName, false); err != nil {
+			return err
+		}
+		return o.syncConstraintCatalogRow(tbl)
 	}
 	// Stamped before the build for restart durability, as in ADD PRIMARY KEY.
 	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, false, act.NullsNotDistinct, nil, nil, &btreeIndexProps{Tablespace: consTSOID,

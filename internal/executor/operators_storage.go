@@ -6080,6 +6080,9 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	if idx.Order.Wrong() {
 		return misorderedIndexError(idx)
 	}
+	if idx.WithoutOverlaps {
+		return checkWithoutOverlaps(ctx, tbl, idx, cols, row, rel, pos)
+	}
 	if idx.IsExclusion {
 		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
 	}

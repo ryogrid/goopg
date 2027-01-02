@@ -126,9 +126,6 @@ var upperToken = regexp.MustCompile(`\b[A-Z][A-Z0-9_]*\b`)
 // that are still unported — exactly the blinding this gate exists to prevent.
 var blindRules = map[string]bool{
 	"func_name_keyword": true,
-	// uq_cols spells `UNIQUE (c WITHOUT OVERLAPS)` only to reproduce legacy's
-	// misreading of the two words as column names.
-	"uq_cols": true,
 }
 
 var ruleHead = regexp.MustCompile(`^([a-z_][A-Za-z0-9_]*):`)

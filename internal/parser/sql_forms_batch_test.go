@@ -141,11 +141,11 @@ func TestSetLocalSessionAuthorization(t *testing.T) {
 	}
 }
 
-// TestLegacyConstraintQuirks — two legacy readings reproduced bug for bug
-// because the AST is the migration's contract: `UNIQUE (c WITHOUT OVERLAPS)`
-// records the two keywords as two more column names, and a PARENTHESISED
-// exclusion element records every identifier inside as a column and the first
-// operator token as the element's operator.
+// TestLegacyConstraintQuirks — a legacy reading reproduced bug for bug because
+// the AST is the migration's contract: a PARENTHESISED exclusion element
+// records every identifier inside as a column and the first operator token as
+// the element's operator. `UNIQUE (c WITHOUT OVERLAPS)` used to record the two
+// keywords as column names; since M0110-0001j it sets WithoutOverlaps.
 func TestLegacyConstraintQuirks(t *testing.T) {
 	for _, q := range []string{
 		"CREATE TABLE t (valid_at daterange, CONSTRAINT u UNIQUE (valid_at WITHOUT OVERLAPS))",

@@ -8382,6 +8382,9 @@ func buildConstraintDefString(ctx *Context, idx *catalog.Index, pretty bool) str
 		return def
 	}
 	keyCols := "(" + quotedNames(idx.Columns) + ")"
+	if idx.WithoutOverlaps { // ruleutils.c: conperiod
+		keyCols = "(" + quotedNames(idx.Columns) + " WITHOUT OVERLAPS)"
+	}
 	var keyword string
 	if idx.Primary {
 		keyword = "PRIMARY KEY"

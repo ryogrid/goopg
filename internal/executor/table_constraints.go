@@ -100,7 +100,7 @@ func newTableKeys(s *parser.CreateTableStmt, cols []catalog.Column) ([]parser.Ta
 }
 
 func sameKeyIndex(a, b *parser.TableConstraintDef) bool {
-	return !a.IsExclusion && !b.IsExclusion &&
+	return !a.IsExclusion && !b.IsExclusion && a.WithoutOverlaps == b.WithoutOverlaps &&
 		slices.Equal(a.Columns, b.Columns) && slices.Equal(a.IncludeColumns, b.IncludeColumns) &&
 		a.NullsNotDistinct == b.NullsNotDistinct && a.Deferrable == b.Deferrable && a.InitiallyDeferred == b.InitiallyDeferred &&
 		a.IndexTablespace == b.IndexTablespace // transformIndexConstraints compares indexspace too
@@ -145,8 +145,9 @@ func primaryKeyColumns(keys []parser.TableConstraint) []string {
 	return nil
 }
 
-// createKeyIndex makes the index of a key of a new table.
-func (o *ddlOp) createKeyIndex(s *parser.CreateTableStmt, tbl *catalog.Table, k parser.TableConstraintDef) error {
+// createKeyIndex makes the index of a key of a new table; pos is the
+// constraint's.
+func (o *ddlOp) createKeyIndex(s *parser.CreateTableStmt, tbl *catalog.Table, k parser.TableConstraintDef, pos int) error {
 	if k.Name == "" {
 		switch {
 		case k.IsPrimary:
@@ -162,6 +163,9 @@ func (o *ddlOp) createKeyIndex(s *parser.CreateTableStmt, tbl *catalog.Table, k 
 	}
 	name := parser.ObjectName{Schema: s.Name.Schema, Name: k.Name}
 	k.ExclusionWhere, _ = bindTreeNames(o.ctx, k.ExclusionWhere, "", tableScope("", tbl.Name, tbl.Columns))
+	if k.WithoutOverlaps {
+		return o.createWithoutOverlapsIndex(pos, name, tbl, k)
+	}
 	btreeExclusion := k.IsExclusion && k.ExclusionOp == "=" && strings.EqualFold(k.Method, "btree")
 	if k.IsExclusion && !btreeExclusion {
 		return o.createExclusionIndexStub(s.Pos(), name, tbl, k)

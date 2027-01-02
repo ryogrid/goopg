@@ -1806,6 +1806,10 @@ type TableConstraintDef struct {
 	// EXCLUDE constraint of CREATE TABLE: `USING INDEX TABLESPACE name`, the
 	// tablespace of the constraint's index ("" = the default). M0150-0101.
 	IndexTablespace string `dump:"omitempty"`
+	// WithoutOverlaps is gram.y's WITHOUT OVERLAPS on a PRIMARY KEY or UNIQUE
+	// constraint: the last column is a range or multirange that must not
+	// overlap among rows equal in the others (a temporal key). M0110-0001j.
+	WithoutOverlaps bool `dump:"omitempty"`
 }
 
 // TableForeignKeyDef describes a table-level FOREIGN KEY constraint, e.g.
@@ -4087,6 +4091,9 @@ type AlterTableAction struct {
 	Deferrable        bool     // true if `DEFERRABLE`; false (default) if NOT DEFERRABLE or omitted
 	InitiallyDeferred bool     // true if `INITIALLY DEFERRED` (implies Deferrable); DU-002
 	NullsNotDistinct  bool     // true if `NULLS NOT DISTINCT` for UNIQUE constraint; DU-002
+	// WithoutOverlaps: a PRIMARY KEY / UNIQUE whose last column is WITHOUT
+	// OVERLAPS (M0110-0001j).
+	WithoutOverlaps bool `dump:"omitempty"`
 	OnDelete          FKAction // referential action for ON DELETE (default NO ACTION)
 	OnUpdate   FKAction // referential action for ON UPDATE (default NO ACTION)
 	// OnDeleteSetCols restricts an `ON DELETE SET NULL|DEFAULT` action to a

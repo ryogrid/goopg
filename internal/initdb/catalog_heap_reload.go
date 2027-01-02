@@ -1126,6 +1126,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 		conindid             uint32
 		primary              bool
 		deferrable, deferred bool
+		period               bool // conperiod: WITHOUT OVERLAPS (M0110-0001j)
 	}
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2606, Fork: storage.MainFork}
 	cols := executor.PGConstraintColumnsPG18()
@@ -1148,6 +1149,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 				primary:    contype == "p",
 				deferrable: decoded[4].BoolValue(),
 				deferred:   decoded[5].BoolValue(),
+				period:     decoded[19].BoolValue(),
 			}, false, nil
 		})
 	if err != nil {
@@ -1169,6 +1171,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 		idx.IsConstraint = idx.IsConstraint || !ur.primary
 		idx.Deferrable = ur.deferrable
 		idx.InitiallyDeferred = ur.deferred
+		idx.WithoutOverlaps = ur.period
 	}
 	return nil
 }

@@ -58,7 +58,7 @@
 %type <stmt>	stmt SelectStmt simple_select base_select select_with_parens select_no_parens select_bare
 %type <node>	setop_tail setop_op
 %type <ctes>	cte_list
-%type <node>	cte_item opt_search_clause opt_cycle_clause
+%type <node>	cte_item opt_search_clause opt_cycle_clause pk_cols uq_cols
 %type <stmt>	cte_dml_body
 %type <str>	opt_materialized
 %type <str>	opt_cons_tablespace
@@ -86,7 +86,7 @@
 %type <cdef>	column_definition
 %type <cdefs>	column_definitions
 
-%type <strs>	pk_cols uq_cols col_alias_list cte_col_list opt_name_list_p
+%type <strs>	col_alias_list cte_col_list opt_name_list_p
 %type <onames>	drop_name_list
 %type <nodes>	trig_transitions opt_trig_referencing
 %type <node>	trig_event opt_constr_defer constr_defer_words trig_transition opt_trig_foreach comment_target alter_fn_action

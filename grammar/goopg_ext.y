@@ -189,21 +189,31 @@ table_element:
 
 table_constraint:
 		PRIMARY KEY pk_cols opt_include opt_cons_tablespace opt_constr_attrs
-			{ a, _ := $6.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, pk: $3, pkIncl: $4, pkTS: $5, pkAttrs: a} }
+			{
+				a, _ := $6.(*constrAttrs)
+				k := $3.(*keyCols)
+				$$ = &tableElem{keyPos: $<p>1, pk: k.cols, pkPeriod: k.withoutOverlaps, pkIncl: $4, pkTS: $5, pkAttrs: a}
+			}
 	| UNIQUE opt_unique_nnd uq_cols opt_include opt_cons_tablespace opt_constr_attrs
-			{ a, _ := $6.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, uq: [][]string{$3}, uqNND: $2, uqIncl: $4, uqTS: $5, uqAttrs: a} }
+			{
+				a, _ := $6.(*constrAttrs)
+				k := $3.(*keyCols)
+				$$ = &tableElem{keyPos: $<p>1, uq: [][]string{k.cols}, uqPeriod: k.withoutOverlaps, uqNND: $2, uqIncl: $4, uqTS: $5, uqAttrs: a}
+			}
 	| CONSTRAINT ColId PRIMARY KEY pk_cols opt_include opt_cons_tablespace opt_constr_attrs
 			{
 				a, _ := $8.(*constrAttrs)
-				d := namedTableConstraint($2, $5, true, $6, false, a)
-				d.IndexTablespace = $7
-				$$ = &tableElem{keyPos: $<p>1, pk: $5, namedPk: d}
+				k := $5.(*keyCols)
+				d := namedTableConstraint($2, k.cols, true, $6, false, a)
+				d.IndexTablespace, d.WithoutOverlaps = $7, k.withoutOverlaps
+				$$ = &tableElem{keyPos: $<p>1, pk: k.cols, namedPk: d}
 			}
 	| CONSTRAINT ColId UNIQUE opt_unique_nnd uq_cols opt_include opt_cons_tablespace opt_constr_attrs
 			{
 				a, _ := $8.(*constrAttrs)
-				d := namedTableConstraint($2, $5, false, $6, $4, a)
-				d.IndexTablespace = $7
+				k := $5.(*keyCols)
+				d := namedTableConstraint($2, k.cols, false, $6, $4, a)
+				d.IndexTablespace, d.WithoutOverlaps = $7, k.withoutOverlaps
 				$$ = &tableElem{keyPos: $<p>1, namedUq: d}
 			}
 	/* EXCLUDE constraints — gram.y ExclusionConstraintElem. Anonymous ones go
@@ -321,15 +331,15 @@ opt_exclude_where:
 		/* empty */        { $$ = (Expr)(nil) }
 	| WHERE '(' a_expr ')' { $$ = $3 }
 
+/* gram.y columnList opt_without_overlaps: WITHOUT OVERLAPS marks the last
+   key column as the period of a temporal key (M0110-0001j). */
 pk_cols:
-		'(' colid_list ')'   { $$ = $2 }
+		'(' colid_list ')'                      { $$ = &keyCols{cols: $2} }
+	| '(' colid_list WITHOUT OVERLAPS ')'   { $$ = &keyCols{cols: $2, withoutOverlaps: true} }
 
 uq_cols:
-		'(' colid_list ')'   { $$ = $2 }
-	/* `UNIQUE (valid_at WITHOUT OVERLAPS)` — legacy's column-list loop takes
-	   the two keywords as two more COLUMN NAMES. Reproduced as-is; the AST is
-	   the contract. */
-	| '(' colid_list WITHOUT OVERLAPS ')'   { $$ = append($2, "without", "overlaps") }
+		'(' colid_list ')'                      { $$ = &keyCols{cols: $2} }
+	| '(' colid_list WITHOUT OVERLAPS ')'   { $$ = &keyCols{cols: $2, withoutOverlaps: true} }
 
 /* col_type_name — cast_typename plus optional typmod args; arrays ride
    cast_typename's own suffix and are re-detected in the action. */
@@ -1582,7 +1592,8 @@ at_constraint:
 		PRIMARY KEY pk_cols opt_include opt_cons_tablespace at_constr_tail
 			{
 				a := NewATActionAt(AlterTableAddPrimaryKey, $<p>1)
-				a.Columns, a.IncludeColumns, a.IndexTablespace = $3, $4, $5
+				k := $3.(*keyCols)
+				a.Columns, a.WithoutOverlaps, a.IncludeColumns, a.IndexTablespace = k.cols, k.withoutOverlaps, $4, $5
 				$$ = applyATTail(a, mustATTail($6))
 			}
 	| PRIMARY KEY USING INDEX ColId at_constr_tail
@@ -1595,7 +1606,8 @@ at_constraint:
 			{
 				a := NewATActionAt(AlterTableAddUnique, $<p>1)
 				a.NullsNotDistinct = $2
-				a.Columns, a.IncludeColumns, a.IndexTablespace = $3, $4, $5
+				k := $3.(*keyCols)
+				a.Columns, a.WithoutOverlaps, a.IncludeColumns, a.IndexTablespace = k.cols, k.withoutOverlaps, $4, $5
 				$$ = applyATTail(a, mustATTail($6))
 			}
 	| UNIQUE USING INDEX ColId at_constr_tail

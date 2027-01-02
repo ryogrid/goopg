@@ -1007,6 +1007,13 @@ type colSpec struct {
 
 // tableElem is one element of a CREATE TABLE parens list: a column spec or a
 // table-level PRIMARY KEY / UNIQUE marker.
+// keyCols is gram.y's columnList opt_without_overlaps of a PRIMARY KEY or
+// UNIQUE constraint (M0110-0001j).
+type keyCols struct {
+	cols            []string
+	withoutOverlaps bool
+}
+
 type tableElem struct {
 	col        *colSpec
 	keyPos     int // of a PRIMARY KEY, UNIQUE, EXCLUDE or FOREIGN KEY constraint
@@ -1026,6 +1033,8 @@ type tableElem struct {
 	pkIncl     []string
 	pkAttrs    *constrAttrs
 	pkTS, uqTS string // USING INDEX TABLESPACE of the anonymous key (M0150-0101)
+	// pkPeriod / uqPeriod: the anonymous key ends in WITHOUT OVERLAPS (M0110-0001j).
+	pkPeriod, uqPeriod bool
 	withPairs  [][2]string
 	inherits   []ObjectName
 	asSelect   *SelectStmt

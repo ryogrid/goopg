@@ -93,7 +93,7 @@ func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointe
 // the key, which the next row can overwrite, or nil if the index gets no entry: a row with a NULL key in an index
 // that does not store them.
 func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
-	if idx.IsExclusion && idx.ExclusionOp == "&&" {
+	if idx.IsExclusion && idx.ExclusionOp == "&&" || idx.WithoutOverlaps {
 		// There is no entry; the others find the row in the heap.
 		if p := takeUniqueProbe(ctx, row, idx); p != nil {
 			*p.own = ptr

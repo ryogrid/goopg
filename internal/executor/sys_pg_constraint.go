@@ -407,7 +407,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 		NewBoolDatum(true),                             // 17 conislocal
 		NewIntDatum(0),                                 // 18 coninhcount
 		NewBoolDatum(false),                            // 19 connoinherit
-		NewBoolDatum(false),                            // 20 conperiod
+		NewBoolDatum(idx.WithoutOverlaps),              // 20 conperiod
 		conkeyDatum,                                    // 21 conkey — the constraint's key columns
 		NullDatum,                                      // 22 confkey
 		NullDatum,                                      // 23 conpfeqop

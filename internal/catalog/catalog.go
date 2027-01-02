@@ -2654,6 +2654,11 @@ type Index struct {
 	IsConstraint  bool   // true when index backs a named UNIQUE/PK constraint (not bare CREATE INDEX)
 	IsExclusion   bool   // true when index backs an EXCLUDE USING constraint
 	ExclusionOp   string // per-column exclusion operator (e.g. "=")
+	// WithoutOverlaps marks the GiST index of a PRIMARY KEY / UNIQUE (…,
+	// period WITHOUT OVERLAPS): pg_constraint.conperiod, pg_index
+	// indisexclusion; the executor checks it as an exclusion constraint
+	// (= on the leading columns, && on the last). M0110-0001j.
+	WithoutOverlaps bool
 	// NullsNotDistinct mirrors pg_index.indnullsnotdistinct: true when a UNIQUE
 	// index was declared `NULLS NOT DISTINCT` (PG 15+). pg_get_indexdef /
 	// BuildIndexDef re-emits the clause so pg_dump round-trips it. DU-002 slice 134.
@@ -8741,6 +8746,9 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 		row[16] = "0"
 		row[17] = "f"
 		row[18] = "f"
+		if idx.WithoutOverlaps {
+			row[18] = "t" // conperiod
+		}
 		row[19] = "{" + strings.Join(keyNums, ",") + "}"
 		row[25] = "t" // conenforced: always true in v0
 		out = append(out, row)
@@ -9031,7 +9039,7 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			boolStr(idx.Unique),              // indisunique
 			boolStr(idx.NullsNotDistinct),    // indnullsnotdistinct
 			boolStr(idx.Primary),             // indisprimary
-			boolStr(idx.IsExclusion),         // indisexclusion
+			boolStr(idx.IsExclusion || idx.WithoutOverlaps), // indisexclusion
 			boolStr(idx.IsImmediate()),       // indimmediate (M0134-0161)
 			boolStr(idx.IsClustered),         // indisclustered (DU-002 slice 320)
 			boolStr(!idx.Invalid),            // indisvalid (M0148-0001c3a8a)

@@ -15879,10 +15879,11 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 		if err != nil {
 			return nil, err
 		}
-		if idx.IsExclusion && out.Action == OnConflictActionUpdate {
+		// A WITHOUT OVERLAPS key is an exclusion constraint (M0110-0001j).
+		if (idx.IsExclusion || idx.WithoutOverlaps) && out.Action == OnConflictActionUpdate {
 			return nil, &PlanError{Code: "42809", Message: "ON CONFLICT DO UPDATE not supported with exclusion constraints"}
 		}
-		if idx.IsExclusion && idx.ExclusionOp != "=" {
+		if idx.IsExclusion && idx.ExclusionOp != "=" || idx.WithoutOverlaps {
 			out.ExclusionArbiter = idx
 			return out, nil
 		}
@@ -16012,7 +16013,9 @@ func resolveDefaultDoNothingArbiter(tbl *catalog.Table, targetAlias string, cat 
 	}
 	var chosen *catalog.Index
 	for _, idx := range plannerIndexes(cat, tbl) {
-		if !idx.Unique {
+		// A WITHOUT OVERLAPS key has no btree to probe; the insertion's own
+		// check of it finds the conflict (M0110-0001j).
+		if !idx.Unique || idx.WithoutOverlaps {
 			continue
 		}
 		if chosen == nil || idx.Primary {
@@ -16140,7 +16143,9 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		}
 	}
 	for _, idx := range plannerIndexes(cat, tbl) {
-		if !idx.Unique {
+		// infer_arbiter_indexes infers no exclusion constraint from a column
+		// list, a WITHOUT OVERLAPS key included (M0110-0001j).
+		if !idx.Unique || idx.WithoutOverlaps {
 			continue
 		}
 		// Partial indexes require an inference predicate in the ON CONFLICT
