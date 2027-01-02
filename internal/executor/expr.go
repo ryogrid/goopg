@@ -12732,6 +12732,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "pg_relation_size":
 		return evalPgRelationSize(x, slot, ctx)
 
+	case "pg_relation_is_updatable": // M0150-0148
+		return evalPgRelationIsUpdatable(x, slot, ctx)
+
+	case "pg_column_is_updatable":
+		return evalPgColumnIsUpdatable(x, slot, ctx)
+
 	case "pg_total_relation_size":
 		return evalPgTotalRelationSize(x, slot, ctx)
 

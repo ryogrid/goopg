@@ -54,6 +54,18 @@ func SeedRelationStorage(oid uint32) (filenode uint32, relkind string, shared bo
 	return 0, "", false, false
 }
 
+// SeedRelation is the relname and relkind of a relation of PG 18.3's initdb
+// from its seeded pg_class row; ok is false for an OID that is not one.
+func SeedRelation(oid uint32) (name, relkind string, ok bool) {
+	key := strconv.FormatUint(uint64(oid), 10)
+	for _, r := range seedPgClassRows {
+		if len(r) >= 18 && r[0] == key {
+			return r[1], r[17], true
+		}
+	}
+	return "", "", false
+}
+
 var seedViewNames = sync.OnceValue(func() map[string]bool {
 	m := map[string]bool{}
 	for _, r := range seedPgClassRows {

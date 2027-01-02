@@ -21,10 +21,18 @@ const (
 // foreign table, or an automatically updatable view. includeCols, when not
 // nil, limits the view columns that count (positions in tbl.Columns).
 func RelationIsUpdatable(tbl *catalog.Table, cat catalog.Catalog, includeCols []int) int {
-	return relationIsUpdatable(tbl, cat, includeCols, map[uint32]bool{})
+	return relationIsUpdatable(tbl, cat, includeCols, false, map[uint32]bool{})
 }
 
-func relationIsUpdatable(tbl *catalog.Table, cat catalog.Catalog, includeCols []int, outer map[uint32]bool) int {
+// RelationIsUpdatableTriggers is relation_is_updatable with its
+// include_triggers argument: with it, the INSTEAD OF row triggers of a view
+// count as supporting their events, at every level (pg_relation_is_updatable,
+// pg_column_is_updatable). M0150-0148.
+func RelationIsUpdatableTriggers(tbl *catalog.Table, cat catalog.Catalog, includeCols []int, includeTriggers bool) int {
+	return relationIsUpdatable(tbl, cat, includeCols, includeTriggers, map[uint32]bool{})
+}
+
+func relationIsUpdatable(tbl *catalog.Table, cat catalog.Catalog, includeCols []int, includeTriggers bool, outer map[uint32]bool) int {
 	if tbl == nil || outer[tbl.OID] {
 		return 0
 	}
@@ -47,6 +55,19 @@ func relationIsUpdatable(tbl *catalog.Table, cat catalog.Catalog, includeCols []
 	}
 	if events == relUpdatableAll {
 		return events
+	}
+	if includeTriggers {
+		for _, ev := range []struct {
+			name string
+			bit  int
+		}{{"insert", RelUpdatableInsert}, {"update", RelUpdatableUpdate}, {"delete", RelUpdatableDelete}} {
+			if HasRowTrigger(tbl, catalog.TriggerInsteadOf, ev.name) {
+				events |= ev.bit
+			}
+		}
+		if events == relUpdatableAll {
+			return events
+		}
 	}
 	switch catalog.TableRelkind(tbl) {
 	case "f":
@@ -76,7 +97,7 @@ func relationIsUpdatable(tbl *catalog.Table, cat catalog.Catalog, includeCols []
 	if k := catalog.TableRelkind(base); k != "r" && k != "p" {
 		// adjust_view_column_set: an empty set is NULL, all columns.
 		outer[tbl.OID] = true
-		auto &= relationIsUpdatable(base, cat, cols, outer)
+		auto &= relationIsUpdatable(base, cat, cols, includeTriggers, outer)
 		delete(outer, tbl.OID)
 	}
 	return events | auto
