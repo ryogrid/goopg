@@ -2640,7 +2640,8 @@ func fnAttrsCheck(l yyLexer, a *fnAttrs, what string) (string, bool, int) {
 			lang = "sql"
 		}
 		if lang != "c" {
-			return fmt.Sprintf("only one AS item needed for language %q", lang), true, endPos(l)
+			// interpret_AS_clause reports it with no position. M0150-0140.
+			return fmt.Sprintf("only one AS item needed for language %q", lang), true, -1
 		}
 	}
 	return "", false, 0

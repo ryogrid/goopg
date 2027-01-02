@@ -76,6 +76,10 @@ func (p *exprPrinter) trimSpaces() {
 
 // contextKeyword is appendContextKeyword with PRETTYFLAG_INDENT.
 func (p *exprPrinter) contextKeyword(s string, before, after, plus int) {
+	if p.flat { // appendContextKeyword without PRETTYFLAG_INDENT
+		p.add(s)
+		return
+	}
 	p.indent += before
 	p.trimSpaces()
 	amount := max(p.indent, 0)
@@ -105,7 +109,9 @@ func (p *exprPrinter) viewQuery(q *viewQuery, names []string, shown bool) {
 	outer, indent := p.printed, p.indent
 	defer func() { p.printed, p.indent = outer, indent }()
 	q.setNames()
-	p.printed = printedQuery{q: q, prefix: q.parent != nil || len(q.rtes) != 1, names: names, shown: shown}
+	// A SQL function's body has the function's namespace above it
+	// (print_function_sqlbody's parentnamespace), so varprefix is always on.
+	p.printed = printedQuery{q: q, prefix: q.parent != nil || len(q.rtes) != 1 || q.env.funcName != "", names: names, shown: shown}
 	p.with(q)
 	if q.set != nil {
 		p.setOperation(q.set)
@@ -248,7 +254,9 @@ func (p *exprPrinter) targetName(i int, t viewTarget) string {
 // basicSelect is get_basic_select_query.
 func (p *exprPrinter) basicSelect(q *viewQuery) {
 	p.indent += prettyIndentStd
-	p.add(" ")
+	if !p.flat { // PRETTY_INDENT
+		p.add(" ")
+	}
 	if p.simpleValues(q) {
 		p.values(q.rtes[0].values)
 		return

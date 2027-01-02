@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -24,6 +25,10 @@ type viewEnv struct {
 	visible func(schema, name string) bool // RelationIsVisible
 	funcs   *parsefunc.Catalog
 	literal func(pos int, typ uint32, value string)
+	// params and funcName are those of the SQL function whose body is
+	// printed (deparse_namespace funcname / argnames). M0150-0140.
+	params   []viewParam
+	funcName string
 }
 
 // viewQuery is a Query.
@@ -1096,6 +1101,9 @@ func (q *viewQuery) columnRef(c *parser.ColumnRef) (*ruleNode, error) {
 		blind = lvl.blind
 	}
 	if c.Table != "" {
+		if n := q.param(c); n != nil { // function.name
+			return n, nil
+		}
 		return nil, errNotPrintable
 	}
 	// The name of a relation is its whole row.
@@ -1109,7 +1117,47 @@ func (q *viewQuery) columnRef(c *parser.ColumnRef) (*ruleNode, error) {
 		}
 		blind = lvl.blind
 	}
+	if n := q.param(c); n != nil {
+		return n, nil
+	}
 	return nil, errNotPrintable
+}
+
+// param is sql_fn_post_column_ref: a name no column takes is a parameter of
+// the function, written bare or as function.name. It prints as get_parameter
+// does — qualified with the function's name when a query level has a range
+// table entry the name could be mistaken for a column of.
+func (q *viewQuery) param(c *parser.ColumnRef) *ruleNode {
+	if c.Schema != "" || c.Table != "" && c.Table != q.env.funcName {
+		return nil
+	}
+	for i, p := range q.env.params {
+		if p.name != "" && p.name == c.Column {
+			return q.paramNode(i)
+		}
+	}
+	return nil
+}
+
+// paramNode is get_parameter for the function's parameter i (from 0): its
+// name, qualified when a query level has a range table entry, or $n when it
+// has none.
+func (q *viewQuery) paramNode(i int) *ruleNode {
+	if i < 0 || i >= len(q.env.params) {
+		return nil
+	}
+	p := q.env.params[i]
+	name := "$" + strconv.Itoa(i+1)
+	if p.name != "" {
+		name = pgQuoteIdent(p.name)
+		for lvl := q; lvl != nil; lvl = lvl.parent {
+			if len(lvl.rtes) > 0 {
+				name = pgQuoteIdent(q.env.funcName) + "." + name
+				break
+			}
+		}
+	}
+	return &ruleNode{kind: ruleParam, typ: p.typ, typmod: p.typmod, name: name}
 }
 
 func (q *viewQuery) correlate(lvl *viewQuery) {

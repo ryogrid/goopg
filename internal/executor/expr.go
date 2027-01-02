@@ -14256,6 +14256,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// bodies). goopg has no BEGIN ATOMIC support — no routine carries a
 		// parsed prosqlbody — so this is NULL for every routine, which also
 		// matches what pg_dump's dumpFunc expects for such functions.
+		// M0150-0140: deparseSQLBody can print the body, but pg_dump reads
+		// this column and would then emit RETURN / BEGIN ATOMIC bodies, which
+		// are checked at restore while goopg records no pg_depend from such a
+		// function to the relations it reads — the dump would order the
+		// function before its tables. Kept NULL until M0150-0170.
 		return NullDatum, nil
 	case "pg_get_function_result":
 		// pg_get_function_result(oid) → text: return type
@@ -20788,7 +20793,10 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 
 	// Body
 	body := r.Body
-	if r.BeginAtomic {
+	if text, ok := deparseSQLBody(ctx, r); ok {
+		sb.WriteString(text)
+		sb.WriteByte('\n')
+	} else if r.BeginAtomic {
 		// Substitute $N positional parameter references with named parameters
 		// to match PG's decompiled output format.
 		if len(r.ArgNames) > 0 {

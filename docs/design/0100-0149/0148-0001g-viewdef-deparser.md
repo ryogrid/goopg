@@ -105,3 +105,31 @@ is visible when the first path schema holding its name is its own), and an
 invisible relation prints `schema.name`. Non\-public relations no longer fall
 back. Pin: `TestPgGetViewdefQualifiesInvisibleRelations`; regress matview
 gains the `mvtest_mvschema` viewdef.
+
+## Follow\-up 2027\-01\-02 — SQL\-standard function bodies \(M0150\-0140\)
+
+`pg_get_functiondef` prints a `RETURN …` / `BEGIN ATOMIC … END` body as
+`print_function_sqlbody` does, with this deparser \(`executor/sqlbody_deparse.go`
+`deparseSQLBody`\):
+
+- The stored body text is parsed again and each statement analyzed by
+  `analyzeView`. `viewEnv.params` / `funcName` are the function's input
+  parameters and name \(`deparse_namespace` funcname / argnames\): a name no
+  column takes resolves to a parameter \(`sql_fn_post_column_ref`\), written
+  bare or as `function.name`, and `$n` resolves by number; they become
+  `ruleParam` nodes that print as `get_parameter` — the name, qualified with
+  the function's name when some query level has a range table entry, `$n`
+  when the parameter is unnamed\.
+- A body has the function's namespace above it, so `varprefix` is always on
+  \(Vars print `ft.i`\)\.
+- `RETURN` is deparsed without pretty flags: `exprPrinter.flat` now also
+  makes `contextKeyword` append the keyword in place and drops the leading
+  PRETTY\_INDENT space of a SELECT, so a subquery prints on one line\.
+  `BEGIN ATOMIC` statements use PRETTYFLAG\_INDENT with start indent 1 and
+  column names not visible \(`AS "case"`\)\.
+- A statement the analyzer cannot print \(INSERT / UPDATE / DELETE / MERGE, a
+  RETURN inside BEGIN ATOMIC\) keeps the stored text for the whole body\.
+- `pg_get_function_sqlbody` stays NULL on purpose: pg\_dump would emit the
+  deparsed bodies, which are checked at restore, and goopg records no
+  pg\_depend from such a function to the relations it reads, so the dump would
+  create the function before its tables \(M0150\-0170\)\.

@@ -1160,7 +1160,8 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	if body.len() == 0 {
 		// Empty body with non-void return type → "final statement must be SELECT"
 		if retTypeName != "" && retTypeName != "void" {
-			return Datum{}, &ExecError{Code: "42P13", Pos: pos,
+			// check_sql_fn_retval reports it with no position. M0150-0140.
+			return Datum{}, &ExecError{Code: "42P13",
 				Message: fmt.Sprintf("return type mismatch in function declared to return %s", canonicalReturnType(retTypeName)),
 				Detail:  "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.",
 				Context: fmt.Sprintf("SQL function %q during startup", r.Name)}

@@ -2001,7 +2001,9 @@ fn_attr:
 				p, at := $<p>2, $<p>1
 				$$ = func(a *fnAttrs) {
 					if a.hasBody {
-						a.fail("duplicate function body specified", true, at)
+						// CreateFunction reports it with no position. M0150-0140.
+						_ = at
+						a.fail("duplicate function body specified", true, -1)
 						return
 					}
 					a.body, a.hasBody, a.isReturnForm = "SELECT "+joinBodyTokens(yylex, p), true, true

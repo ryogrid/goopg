@@ -40,6 +40,7 @@ const (
 	ruleField     // FieldSelect
 	ruleSublink   // SubLink
 	ruleAggregate // Aggref, WindowFunc
+	ruleParam     // Param of a SQL function, printed by name (get_parameter)
 )
 
 // ruleNode is a node of an analyzed expression.
@@ -192,6 +193,11 @@ func constNode(typ uint32, value string) *ruleNode {
 func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 	if p.query != nil {
 		switch x := e.(type) {
+		case *parser.ParamRef:
+			if n := p.query.paramNode(x.Number - 1); n != nil {
+				return n, nil
+			}
+			return nil, errNotPrintable
 		case *parser.ColumnRef:
 			return p.query.columnRef(x)
 		case *parser.StarExpr: // count(t.*)
@@ -1164,6 +1170,8 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 	switch n.kind {
 	case ruleVar:
 		p.variable(n, p.printed.prefix, false)
+	case ruleParam:
+		p.add(n.name)
 	case ruleConst:
 		p.constant(n, true)
 	case ruleOp:
